@@ -11,6 +11,21 @@ from de_latency.analysis.clocks import to_ns
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_dcu_dispatch_uses_calibrated_device_edges_not_host_span(self):
+        from de_latency.analysis.dispatch_windows import index_dispatch_windows
+        markers = []
+        for role, start in [('sample_end', 190), ('exec_start', 100),
+                            ('sample_start', 160), ('exec_end', 150)]:
+            event = make_event('roctracer', 'marker', {
+                'type': 'marker', 'name': role + '|step', 'start_ns': start,
+                'end_ns': start + 5, 'correlationId': 2**40 + start,
+            }, clock_domain='monotonic')
+            event['clock_offset_ns'] = 1_700_000_000_000_000_000
+            markers.append(analysis_record(decode_record(event))['payload'])
+        windows = index_dispatch_windows([{'dispatch_key': 'step', 'start': 1, 'end': 500}], markers)
+        self.assertEqual(windows.gpu['step']['gpu_start_ns'], 1_700_000_000_000_000_100)
+        self.assertEqual(windows.gpu['step']['gpu_end_ns'], 1_700_000_000_000_000_195)
+
     def test_monotonic_ns_after_recent_boot_is_not_seconds(self):
         self.assertEqual(to_ns(123456789), 123456789)
         self.assertEqual(to_ns("123456789"), 123456789)

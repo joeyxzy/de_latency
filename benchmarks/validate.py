@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Isolated real vLLM benchmark and three-source acceptance checks.
 
-Run with the vLLM 0.20 interpreter. --ebpf external permits a separately
+Run with the DTK vLLM interpreter. --ebpf external permits a separately
 authorized monitor without running the server or collector as root.
 """
 import argparse
@@ -49,18 +49,6 @@ def stop_process(proc, timeout=30):
         proc.wait(timeout=10)
 
 
-def gpu_uuids(selection):
-    """Record physical devices; vLLM 0.20 expects numeric visible-device IDs."""
-    devices = subprocess.check_output(
-        ["nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader,nounits"],
-        text=True,
-    )
-    by_index = dict(tuple(part.strip() for part in line.split(",", 1))
-                    for line in devices.splitlines())
-    return ",".join(by_index[item] if item.isdigit() else item
-                    for item in (part.strip() for part in selection.split(",")))
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True)
@@ -94,8 +82,8 @@ def main():
         "TRACER_CUPTI_CONTROL_DIR": str(session),
         "DE_LATENCY_EBPF_READY_FILE": str(session / "ebpf.ready"),
         "DE_LATENCY_STOP_FILE": str(session / "stop"),
-        "CUDA_VISIBLE_DEVICES": args.gpu,
-        "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+        "HIP_VISIBLE_DEVICES": args.gpu,
+        "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
         "PYTHONPATH": os.pathsep.join([str(STARTUP), str(ROOT), env.get("PYTHONPATH", "")]),
         "TRACER_CUPTI_START_ENABLED": "0",
         "TRACER_CUPTI_START_DELAY_SEC": "0",
@@ -120,8 +108,7 @@ def main():
         port_socket.bind(("127.0.0.1", 0))
         port = port_socket.getsockname()[1]
     manifest = {"python": sys.executable, "model": args.model, "gpu": args.gpu,
-                "cuda_visible_devices": env["CUDA_VISIBLE_DEVICES"],
-                "gpu_uuids": gpu_uuids(args.gpu),
+                "hip_visible_devices": env["HIP_VISIBLE_DEVICES"],
                 "gpu_memory_utilization": args.gpu_memory_utilization,
                 "graph": args.graph, "tp": args.tp, "pp": args.pp, "port": port}
     (session / "manifest.json").write_text(json.dumps(manifest, indent=2))
@@ -141,7 +128,8 @@ def main():
         server = spawn("server", cmd, server_env)
         (session / "target.pid").write_text(str(server.pid) + "\n")
         if args.ebpf == "sudo":
-            monitor = spawn("ebpf", ["sudo", "-n", "bash", str(ROOT / "benchmarks/ebpf_session.sh"), str(session)], plain_env)
+            prefix = [] if os.geteuid() == 0 else ["sudo", "-n"]
+            monitor = spawn("ebpf", [*prefix, "bash", str(ROOT / "benchmarks/ebpf_session.sh"), str(session)], plain_env)
         if args.ebpf != "off":
             print(f"Waiting for eBPF: sudo bash {ROOT}/benchmarks/ebpf_session.sh {session}", flush=True)
             wait_for(lambda: (session / "ebpf.ready").exists(), args.timeout, "eBPF ready", [server, collector] + ([monitor] if monitor else []))
@@ -157,13 +145,13 @@ def main():
         worker_pids = {int(line) for line in (session / "targets").read_text().splitlines() if line.isdigit()}
         controls = [session / f"de_latency_cupti_{pid}.sock" for pid in sorted(worker_pids)]
         if not controls:
-            raise RuntimeError("no discovered worker CUPTI control sockets")
+            raise RuntimeError("no discovered worker ROCTracer control sockets")
         responses = {}
         for path in controls:
             response = send_command(str(path), "on", timeout=30)
             responses[path.name] = response
             if not response.startswith("ok ") or "state=on" not in response:
-                raise RuntimeError(f"CUPTI enable failed: {response}")
+                raise RuntimeError(f"ROCTracer enable failed: {response}")
         (session / "cupti_on.json").write_text(json.dumps(responses, indent=2))
         started_ns = time.time_ns()
         bench_cmd = [sys.executable, "-m", "vllm.entrypoints.cli.main", "bench", "serve",
@@ -207,7 +195,7 @@ def main():
         if collector is not None and collector.returncode != 0:
             raise RuntimeError(f"collector failed to drain: exit={collector.returncode}; see collector.log")
 
-    required = {"monkey_patch", "cupti"} | ({"ebpf"} if args.ebpf != "off" else set())
+    required = {"monkey_patch", "roctracer"} | ({"ebpf"} if args.ebpf != "off" else set())
     with (session / "analysis.log").open("w") as out:
         subprocess.run([sys.executable, "-m", "de_latency.analysis.pipeline",
                          str(session / "events.log"), str(session / "trace.json.gz")],

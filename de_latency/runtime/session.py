@@ -116,7 +116,8 @@ def session_environment(session, *, python_enabled=True, cupti_enabled=True, gpu
         "PYTHONPATH": os.pathsep.join(filter(None, [str(STARTUP), str(ROOT), env.get("PYTHONPATH")])),
     })
     if gpu is not None:
-        env["CUDA_VISIBLE_DEVICES"] = gpu
+        env["HIP_VISIBLE_DEVICES"] = gpu
+    env.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     return env
 
 

@@ -1,6 +1,10 @@
-// CUPTI lifecycle and command policy. IO, activity decoding and GPU markers
+// Device tracer lifecycle and command policy. IO, activity decoding and markers
 // belong to independent components; no transport socket is used on this thread.
+#ifdef DE_DCU
+#include "../dcu/activity.h"
+#else
 #include "activity.h"
+#endif
 #include "control_server.h"
 #include "serialize.h"
 #include "support.h"
@@ -19,6 +23,7 @@ enum Kind { Kernel = 1, Memcpy = 2, Memset = 4, Driver = 8, RuntimeApi = 16, Con
 constexpr unsigned all_kinds = 63, kernel_kinds = Kernel | Concurrent;
 constexpr unsigned default_kinds = Concurrent | Memcpy | Memset | Driver | RuntimeApi;
 struct Runtime {
+    pid_t pid = getpid();
     std::mutex mutex;
     std::condition_variable changed;
     std::thread delayed;
@@ -29,6 +34,12 @@ struct Runtime {
 };
 Runtime &runtime() { static Runtime *instance = new Runtime; return *instance; }
 
+#ifdef DE_DCU
+bool set_kinds(unsigned kinds, bool enabled) {
+    return configure_dcu(enabled ? kinds : 0);
+}
+bool flush() { return flush_dcu(); }
+#else
 bool check(CUptiResult status, const char *operation) {
     if (status == CUPTI_SUCCESS) return true;
     const char *text = "unknown";
@@ -50,18 +61,27 @@ bool set_kinds(unsigned kinds, bool enabled) {
 }
 
 bool flush() { return check(cuptiActivityFlushAll(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED), "cuptiActivityFlushAll"); }
+#endif
 
 bool disable(bool graceful) {
     auto &state = activity_state();
     if (!state.enabled.load()) return true;
+    bool ok = true;
     if (graceful) {
+#ifdef DE_DCU
+        ok = synchronize_dcu();
+#else
         CUcontext context = nullptr;
         if (cuCtxGetCurrent(&context) == CUDA_SUCCESS && context) cuCtxSynchronize();
+#endif
     }
-    bool ok = flush();
+    ok = flush() && ok;
     ok = set_kinds(all_kinds, false) && ok;
     ok = flush() && ok;
     state.enabled.store(false);
+#ifdef DE_DCU
+    finish_dcu_capture();
+#endif
     return ok;
 }
 
@@ -69,6 +89,14 @@ bool enable() {
     auto &state = activity_state();
     auto &owner = runtime();
     if (state.enabled.load()) return true;
+#ifdef DE_DCU
+    if (!open_dcu()) return false;
+    owner.registered = true;
+    timespec before{}, after{}, mono{};
+    clock_gettime(CLOCK_REALTIME, &before);
+    clock_gettime(CLOCK_MONOTONIC, &mono);
+    uint64_t timestamp = uint64_t(mono.tv_sec) * 1000000000ULL + mono.tv_nsec;
+#else
     if (!check(cuptiSetThreadIdType(CUPTI_ACTIVITY_THREAD_ID_TYPE_SYSTEM), "cuptiSetThreadIdType")) return false;
     if (!owner.registered) {
         if (!check(cuptiActivityRegisterCallbacks(bufferRequested, bufferCompleted), "cuptiActivityRegisterCallbacks"))
@@ -79,6 +107,7 @@ bool enable() {
     uint64_t timestamp = 0;
     clock_gettime(CLOCK_REALTIME, &before);
     if (!check(cuptiGetTimestamp(&timestamp), "cuptiGetTimestamp")) return false;
+#endif
     clock_gettime(CLOCK_REALTIME, &after);
     int64_t left = int64_t(before.tv_sec) * 1000000000LL + before.tv_nsec;
     int64_t right = int64_t(after.tv_sec) * 1000000000LL + after.tv_nsec;
@@ -118,8 +147,13 @@ std::string command(const std::string &text) {
     if (text == "markers_only on" || text == "markers_only off") {
         bool desired = text == "markers_only on";
         bool ok = true;
-        if (desired != state.markers_only.load() && state.enabled.load())
+        if (desired != state.markers_only.load() && state.enabled.load()) {
+#ifdef DE_DCU
+            ok = flush() && configure_dcu(desired ? runtime().kinds & kernel_kinds : runtime().kinds);
+#else
             ok = set_kinds(runtime().kinds & ~kernel_kinds, !desired);
+#endif
+        }
         if (ok) state.markers_only.store(desired);
         return status(ok ? "ok" : "error=markers_mode_failed");
     }
@@ -128,8 +162,13 @@ std::string command(const std::string &text) {
 
 void tick() {
     std::unique_lock<std::mutex> lock(runtime().mutex, std::try_to_lock);
-    if (lock.owns_lock() && activity_state().enabled.load())
+    if (lock.owns_lock() && activity_state().enabled.load()) {
+#ifdef DE_DCU
+        flush();
+#else
         check(cuptiActivityFlushAll(0), "periodic flush");
+#endif
+    }
 }
 
 bool encode(const UnifiedTraceRecord *record, char *buffer, size_t size) {
@@ -163,6 +202,11 @@ __attribute__((constructor)) void initCuptiTracer() {
     state.capture_queries = read_env_bool("TRACER_CUPTI_CAPTURE_QUERIES", 0);
     state.markers_only.store(read_env_bool("TRACER_CUPTI_MARKERS_ONLY", 0));
     owner.kinds = configured_kinds();
+#ifdef DE_DCU
+    // DTK installs HSA interceptors only before the first HIP initialization.
+    // Prime registration without opening a capture generation or sending events.
+    if ((owner.kinds & Driver) && open_dcu()) prime_hsa();
+#endif
     transport_start(encode);
     control_start(command, tick);
     if (!read_env_bool("TRACER_CUPTI_START_ENABLED", 1)) return;
@@ -177,10 +221,15 @@ __attribute__((constructor)) void initCuptiTracer() {
 
 __attribute__((destructor)) void deinitCuptiTracer() {
     auto &owner = runtime();
+    if (getpid() != owner.pid) return;
     { std::lock_guard<std::mutex> lock(owner.mutex); owner.destroying = true; }
     owner.changed.notify_all();
     if (owner.delayed.joinable()) owner.delayed.join();
     control_stop();
+#ifdef DE_DCU
+    { std::lock_guard<std::mutex> lock(owner.mutex); disable(false); close_dcu(); }
+#else
     { std::lock_guard<std::mutex> lock(owner.mutex); disable(true); }
+#endif
     transport_stop();
 }

@@ -1,5 +1,6 @@
 """GPU utilization CSV consumed by tools/plot_results.py."""
 import csv
+import json
 from contextlib import contextmanager
 import subprocess
 import threading
@@ -8,14 +9,16 @@ import time
 
 def sample():
     output = subprocess.check_output([
-        "nvidia-smi", "--query-gpu=index,utilization.gpu,memory.used",
-        "--format=csv,noheader,nounits",
+        "hy-smi", "--showuse", "--showmeminfo", "vram", "--json",
     ], text=True, timeout=5)
     row = {"timestamp": time.time()}
-    for line in output.splitlines():
-        index, utilization, memory = (part.strip() for part in line.split(","))
-        row[f"gpu{index}_util"] = utilization
-        row[f"gpu{index}_mem"] = memory
+    for card, stats in json.loads(output).items():
+        index = card.removeprefix('card')
+        if index.isdigit():
+            row[f"gpu{index}_util"] = float(stats['HCU use (%)'])
+            row[f"gpu{index}_mem"] = int(stats['vram Total Used Memory (MiB)'])
+    if len(row) == 1:
+        raise RuntimeError('hy-smi returned no DCU counters')
     return row
 
 

@@ -11,7 +11,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 
 SCHEMA_VERSION = 2
-SOURCES = frozenset({"monkey_patch", "cupti", "ebpf"})
+SOURCES = frozenset({"monkey_patch", "cupti", "roctracer", "ebpf"})
 CLOCKS = frozenset({"realtime", "monotonic", "cupti"})
 
 
@@ -96,10 +96,10 @@ its start/end stay monotonic for OS overlap attribution.
     ts = event.get("timestamp_ns")
     if event["event_type"] == "worker_model_execute_span":
         ts = payload.get("emit_wall_ns", ts)
-    if event["source"] == "cupti" and event["clock_domain"] == "cupti":
+    if (event["source"], event["clock_domain"]) in {("cupti", "cupti"), ("roctracer", "monotonic")}:
         offset = event.get("clock_offset_ns")
         if not isinstance(offset, int):
-            raise ValueError("CUPTI event lacks clock_offset_ns calibration")
+            raise ValueError(f'{event["source"]} event lacks clock_offset_ns calibration')
         for key in ("start_ns", "end_ns", "timestamp_ns"):
             if payload.get(key, 0) > 0:
                 payload[key] += offset

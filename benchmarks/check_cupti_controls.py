@@ -1,4 +1,5 @@
-"""Exercise native control transitions with real CUDA work, no vLLM model."""
+"""Exercise native control transitions with real PyTorch device work."""
+from collections import Counter
 import json
 import os
 from pathlib import Path
@@ -102,9 +103,21 @@ def main():
         assert {"normal", "markers", "restored"} <= names and "disabled" not in names, names
         assert any(event["event_type"] == "kernel" for event in events)
         assert any(event["event_type"] == "runtime" for event in events)
+        if any(event['source'] == 'roctracer' for event in events):
+            assert any(event['event_type'] == 'driver' for event in events), 'missing HSA after delayed enable'
+            marker_kernels = {(e['pid'], e['payload']['correlationId']): e['payload'] for e in events
+                              if e['event_type'] == 'kernel' and e['payload']['name'].startswith('de_marker:')}
+            for event in events:
+                if event['event_type'] != 'marker':
+                    continue
+                marker = event['payload']
+                kernel = marker_kernels[event['pid'], marker['correlationId']]
+                assert kernel['name'] == 'de_marker:' + marker['name']
+                assert (kernel['start_ns'], kernel['end_ns']) == (marker['start_ns'], marker['end_ns'])
         stats = json.loads((folder / "events.log.stats.json").read_text())
         assert stats["invalid_events"] == 0
-        print(json.dumps({"passed": True, "events": len(events), "marker_labels": sorted(names)}))
+        print(json.dumps({"passed": True, "events": len(events), "marker_labels": sorted(names),
+                          "types": Counter(event['event_type'] for event in events)}))
 
 
 if __name__ == "__main__":

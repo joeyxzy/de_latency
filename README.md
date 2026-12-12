@@ -1,14 +1,22 @@
 # vLLM latency decomposition
 
-联合采集 Python 请求/调度阶段、CUPTI GPU 活动和 eBPF CPU 调度等待，输出 JSONL、Perfetto trace 与逐请求 TTFT/TPOT 分解。
+联合采集 Python 请求/调度阶段、海光 DTK ROCTracer 设备活动和 eBPF CPU 调度等待，输出 JSONL、Perfetto trace 与逐请求 TTFT/TPOT 分解。
 
-**支持 vLLM 0.20.x。** 当前验收基线是本机 `0.20.2.dev0+g132765e35.d20260512`，Python 3.12、PyTorch 2.11.0+cu128、CUDA 12.8。插桩依赖 vLLM 内部接口；升级 0.20 源码后也应重新运行语义检查和真实 benchmark。
+本分支以 `feature/newer-vllm` 的 `4909b80` 为基线，保留 vLLM 0.20.x 插桩，额外支持海光 `0.18.1+das.dtk2604` 的 `vllm_hcu`。海光验证环境为 BW150、DTK 26.04、Python 3.10、PyTorch HIP 2.10.0。0.20.x 的原 CUDA 验收记录不代表已在 DCU 上验证。
+
+## DCU Marker 与请求区间
+
+`execute_model`、`sample_tokens` 前后在 PyTorch 当前 HIP 流发射单 block、单线程的 `de_marker`。HIP launch ENTER 回调将线程局部的 `role|dispatch_key` 与进程内 correlation ID 绑定；异步 HIP_OPS 记录提供实际设备起止时间。每个标记产生一个 `kernel` 和一个 `marker`，后者沿用新版 `dispatch_windows.py` 的格式。`markers_only` 仍需启用 launch 回调，但不会输出普通 API 或计算 kernel。
+
+同一 dispatch 取 `exec_start/sample_start` 最早的设备开始和 `exec_end/sample_end` 最晚的设备结束。Scheduler 决定请求归属和阶段；设备窗口包含流内空隙，不是 kernel 时间之和。缺失标记时分析器保留 Worker / Scheduler 回退，DCU 自动验收要求请求轨道的 `start_source` 和 `end_source` 均为 `gpu_marker`。独立流只有通过流间依赖才能被这些标记覆盖。
+
+原始 `source=roctracer` 记录使用 monotonic 纳秒和 `clock_offset_ns`，离线统一到 realtime。`driver` 表示 HSA API，`streamId` 表示 ROCTracer queue ID。`cupti` 控制套接字、环境变量及状态文件名保留兼容；`cupti_dropped` 在此后端记录已发现的标记异常，不能证明 DTK 内部绝无丢失。
 
 ## 项目结构
 
 ```text
 de_latency/       Python 产品代码：CLI、collector、插桩、归因、导出
-native/           C/C++/CUDA/eBPF 源码及共享头文件
+native/           C/C++/HIP/eBPF 源码、共享控制与传输、历史 CUDA 后端
 third_party/      第三方头文件、库与历史生成头，和自研代码分开
 benchmarks/       benchmark 客户端、自动验收及专项实验
 tools/            绘图和手动请求示例，不参与产品启动
@@ -23,21 +31,21 @@ results/, plots/  本机客户端结果与图片（不提交）
 
 ## 安装与构建
 
-在已有 vLLM 0.20 环境中执行：
+在已有 DTK 和海光 vLLM 环境中执行：
 
 ```bash
 pip install -e .
 make -j4
 ```
 
-系统依赖：C/C++ 编译器、make、clang（BPF 后端）、bpftool、libbpf、libelf、zlib、ZeroMQ、json-c 和 CUDA/CUPTI 开发文件。Ubuntu 可安装：
+系统依赖：C/C++ 编译器、make、clang（BPF 后端）、bpftool、libbpf、libelf、zlib、ZeroMQ、json-c 和 DTK HIP/ROCTracer 开发文件。Ubuntu 可安装：
 
 ```bash
 sudo apt-get install build-essential clang bpftool pkg-config \
   libbpf-dev libelf-dev zlib1g-dev libzmq3-dev libjson-c-dev
 ```
 
-CUDA 路径默认 `/usr/local/cuda-12.8`，可用 `make CUDA_INSTALL_PATH=/path/to/cuda` 覆盖。产物名称保持为：
+DTK 默认 `/opt/dtk`，可用 `make DTK_HOME=/path/to/dtk BPF_CLANG=/usr/bin/clang-15` 覆盖。容器需能访问 `/dev/kfd`、`/dev/dri` 和宿主 `/opt/hyhal`；联合 eBPF 验证使用 host PID 命名空间、BPF 权限以及 tracefs/debugfs 挂载。产物名称保持为：
 
 ZeroMQ/json-c 安装在自定义目录时，构建先从 pkg-config、再从编译器的库搜索路径获取位置并写入 RUNPATH。也可显式指定 `ZMQ_LIB_PATH` 和 `JSONC_LIB_PATH`；这样 sudo 清理 `LD_LIBRARY_PATH` 后 eBPF monitor 仍能加载依赖。已有产物需要用 `make -B build/ebpf_monitor` 重新链接。
 
@@ -69,9 +77,9 @@ de-latency serve --session bench_results/qps2-01 --gpu 0,1,2,3 -- \
   --enable-chunked-prefill --no-enable-prefix-caching
 ```
 
-默认安装 Python hooks，并在服务健康、worker 就绪后启用 CUPTI；collector 自动启动。看到 `[de-latency] READY` 后可发请求。不会额外发送预热/测试请求，不会添加 eager、显存比例、长度或并行度等隐式服务参数。
+默认安装 Python hooks，并在服务健康、worker 就绪后启用 ROCTracer；collector 自动启动。看到 `[de-latency] READY` 后可发请求。不会额外发送预热/测试请求，不会添加 eager、显存比例、长度或并行度等隐式服务参数。
 
-启动时在 `--` 前添加 `--python off` 或 `--cupti off`，可分别关闭对应组件。Python off 不安装 hooks；CUPTI off 不由工具预加载 tracer。只开启部分来源时不能获得完整的逐请求 TTFT/TPOT 归因。若已有未插桩的服务占用同一端口，需要先由其所有者正常停止并重启；工具不会接管或杀掉它。
+启动时在 `--` 前添加 `--python off` 或 `--roctracer off`（兼容 `--cupti off`），可分别关闭对应组件。只开启部分来源时不能获得完整的逐请求 TTFT/TPOT 归因。
 
 ### 2. 可选：另一终端单独启动 eBPF
 
@@ -108,7 +116,7 @@ de-latency analyze bench_results/qps2-01
 de-latency analyze bench_results/qps2-01 --overview
 ```
 
-它在全量 `trace.json.gz` 之外额外生成 `trace.overview.json.gz`。概览保留请求、Python/worker、scheduler、PP 通信、OS 轨道和 GPU markers，仅省略普通 GPU kernel/内存操作、CUDA API 及 flow 箭头；**不改变全量采集、原始日志或 TTFT/TPOT 归因**。gzip 本身只节约文件体积，不减少全量 trace 的事件数与浏览器解析成本。
+它在全量 `trace.json.gz` 之外额外生成 `trace.overview.json.gz`。概览保留请求、Python/worker、scheduler、PP 通信、OS 轨道和设备 markers，仅省略普通 kernel/内存操作、HIP/HSA API 及 flow 箭头；**不改变全量采集、原始日志或 TTFT/TPOT 归因**。gzip 本身只节约文件体积，不减少全量 trace 的事件数与浏览器解析成本。
 
 如果已有全量 trace，只补概览，不重读 `events.log`、不重新计算分解：
 
@@ -126,7 +134,7 @@ session 目录必须不存在，重复实验请换名字；目录路径不能过
 
 ## 开发者自动验收（自动启动 server 和 benchmark）
 
-### Python + CUPTI
+### Python + ROCTracer
 
 ```bash
 export DE_LATENCY_MODEL=/path/to/model
@@ -137,7 +145,7 @@ DE_LATENCY_DISABLE_SITECUSTOMIZE=1 python benchmarks/validate.py \
 
 默认 eager、16 个请求、64 输入 token、32 输出 token。session 目录必须不存在，且路径足够短以容纳 Unix socket。脚本使用独立的端口、socket、日志、目标文件和进程组。
 
-CUDA Graph 与多卡示例：
+Graph 与多卡示例（待海光实机验证）：
 
 ```bash
 DE_LATENCY_DISABLE_SITECUSTOMIZE=1 python benchmarks/validate.py \
@@ -149,7 +157,7 @@ DE_LATENCY_DISABLE_SITECUSTOMIZE=1 python benchmarks/validate.py \
   --gpu-memory-utilization 0.35 --session bench_results/tp2pp2-01 --ebpf off
 ```
 
-显存比例需要按模型和可用显存调整。GPU 使用数字索引，runner 设置 `CUDA_DEVICE_ORDER=PCI_BUS_ID`，并将 GPU UUID 写入 manifest 便于核对。
+显存比例需要按模型和可用显存调整。DCU 使用数字索引，runner 将 `HIP_VISIBLE_DEVICES` 写入 manifest。
 
 ### 三路采集：单独授权 eBPF
 
@@ -219,23 +227,23 @@ PYTHONPATH="$PWD/de_latency/instrumentation/startup:$PWD" TRACER_EBPF_START_ENAB
 | `DE_LATENCY_LOG_PATH` | collector JSONL 路径 |
 | `TRACER_WORKER_PID_FILE` | worker PID 与 `tid:<native_tid>` 目标文件 |
 | `TRACER_CUPTI_CONTROL_DIR` / `TRACER_MONKEYPATCH_CONTROL_DIR` | 控制 socket 目录 |
-| `TRACER_CUPTI_START_ENABLED=0` | 启动时暂停 CUPTI，模型就绪后启用 |
+| `TRACER_CUPTI_START_ENABLED=0` | 启动时暂停设备采集，模型就绪后启用 |
 | `TRACER_CUPTI_CAPTURE_QUERIES=1` | 保留设备信息/状态查询记录；默认过滤以降低采集流量 |
-| `TRACER_DEBUG_LOG_PATH` | CUPTI 调试日志；runner 使用 session 内路径 |
+| `TRACER_DEBUG_LOG_PATH` | 设备采集调试日志；runner 使用 session 内路径 |
 | `DE_LATENCY_MARKER_DEBUG=1` | 记录 GPU marker 调用错误 |
 
-默认过滤的 API 列表见 `native/cupti/activity.cpp:is_query`。过滤量单独报告为 `filtered_queries`，不计为丢包；kernel、marker、launch、同步、分配和数据传输仍采集。完整查询采集的高负载零丢包尚未验收。
+默认过滤的 HIP API 列表见 `native/dcu/activity.cpp:callback`。过滤量单独报告为 `filtered_queries`，不计为丢包；kernel、marker、launch、同步、分配和数据传输仍采集。完整查询采集的高负载零丢包尚未验收。
 
 ## 检查与架构
 
 ```bash
 python -m unittest discover -s tests -v
 DE_LATENCY_DISABLE_SITECUSTOMIZE=1 python benchmarks/check_vllm_semantics.py
-CUDA_VISIBLE_DEVICES=0 DE_LATENCY_DISABLE_SITECUSTOMIZE=1 python benchmarks/check_cupti_controls.py
+HIP_VISIBLE_DEVICES=0 DE_LATENCY_DISABLE_SITECUSTOMIZE=1 python benchmarks/check_cupti_controls.py
 python benchmarks/replay_regression.py historical.log baseline.compute_breakdown.json replay.json
 ```
 
-语义检查直接对照当前安装的 vLLM 原实现，覆盖正常输出、取消、异常及输出循环，不加载模型权重。CUPTI 控制检查需要 GPU，但不加载模型，验证 on/off/flush/markers-only 与重启后的真实 CUDA 事件。数值回归比较逐请求分解、汇总、缺失项和 prefill re-entry。
+语义检查直接对照当前安装的 vLLM 原实现，覆盖正常输出、取消、异常及输出循环，不加载模型权重。控制检查需要 DCU，但不加载模型，验证 on/off/flush/markers-only 与重启后的真实 HIP 事件。数值回归比较逐请求分解、汇总、缺失项和 prefill re-entry。
 
 新采集的 TTFT 分解使用 version 5 的独占墙钟区间，避免 OS 等待重复叠加及 worker 执行窗口越过首 token；旧 v1 日志保留 version 4 的历史数值口径。
 

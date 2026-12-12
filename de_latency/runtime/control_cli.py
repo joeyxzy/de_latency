@@ -15,7 +15,7 @@ def parse_args():
     parser.add_argument("command", choices=["status", "on", "off"], help="Control command.")
     parser.add_argument(
         "--tool",
-        choices=["all", "monkeypatch", "cupti", "ebpf"],
+        choices=["all", "monkeypatch", "cupti", "roctracer", "ebpf"],
         default="all",
         help="Which tracing tool to control.",
     )
@@ -28,14 +28,14 @@ def parse_args():
         "--mode",
         choices=["graceful", "fast"],
         default="graceful",
-        help="Only applies to CUPTI off.",
+        help="Only applies to device tracing off.",
     )
     parser.add_argument("--timeout", type=float, default=60.0, help="Socket timeout in seconds (includes graceful drain).")
     parser.add_argument(
         "--markers-only",
         choices=["on", "off"],
         default=None,
-        help="Enable/disable CUPTI markers-only mode (only collect de_marker events to reduce log size).",
+        help="Enable/disable markers-only mode (only collect de_marker events to reduce log size).",
     )
     return parser.parse_args()
 
@@ -293,7 +293,7 @@ def main():
         print_results("monkeypatch:", results, failures)
         overall_failures += len(failures)
 
-    if args.tool in {"all", "cupti"}:
+    if args.tool in {"all", "cupti", "roctracer"}:
         if args.markers_only is not None:
             markers_cmd = f"markers_only {args.markers_only}"
             results, failures = run_cupti(state, markers_cmd, args.timeout)

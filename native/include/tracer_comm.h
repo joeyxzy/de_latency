@@ -25,12 +25,12 @@ typedef struct {
     uint64_t end_ns;
     uint32_t pid;
     uint32_t tid; // This will hold the OS TID for API calls
-    uint32_t correlationId;
+    uint64_t correlationId;
 
     // GPU Activity Fields (used by KERNEL, MEMCPY, MEMSET)
     uint32_t deviceId;
     uint32_t contextId;
-    uint32_t streamId;
+    uint64_t streamId;
 
     // API Activity Fields (used by DRIVER, RUNTIME)
     uint32_t cbid;
@@ -38,7 +38,9 @@ typedef struct {
     // --- Type-Specific Data ---
     char name[256];                     // For KERNEL name or MEMCPY kind
     uint32_t memset_value;              // For MEMSET
-    uint32_t memcpy_runtimeCorrelationId; // For MEMCPY
+    uint64_t memcpy_runtimeCorrelationId; // For MEMCPY
+    uint64_t bytes;
+    uint8_t has_memory_args;
 
     // For KERNEL geometry
     uint32_t gridX, gridY, gridZ;

@@ -1,4 +1,4 @@
-"""Compatibility bootstrap for worker-side hooks (vLLM 0.20 only)."""
+"""Install worker-side hooks for vLLM and the HCU platform plugin."""
 import logging
 import os
 import sys

@@ -1,17 +1,20 @@
 """Acceptance gates for real captures, including producer loss and attribution."""
 import json
 import math
+from collections import defaultdict
 
-from de_latency.protocol import LogDiagnostics, iter_log
+from de_latency.protocol import LogDiagnostics, iter_log, analysis_record
 from de_latency.export.trace_io import iter_trace_events
 
 
 def validate_capture(session, prompts, required_sources, *, trace_stem="trace"):
     errors = []
     stats = LogDiagnostics()
+    backend = "roctracer" if "roctracer" in required_sources else "cupti"
     invalid_kernels = 0
     kernel_pids = set()
     marker_pids = set()
+    marker_edges = defaultdict(lambda: defaultdict(list))
     graph_launches = 0
     ranks = set()
     manifest = json.loads((session / "manifest.json").read_text())
@@ -19,14 +22,22 @@ def validate_capture(session, prompts, required_sources, *, trace_stem="trace"):
         if event["schema_version"] != 2:
             errors.append("non-v2 event in new capture")
             break
-        if event["source"] == "cupti" and event["event_type"] == "kernel":
+        if event["source"] == backend and event["event_type"] == "kernel":
             kernel_pids.add(event["pid"])
             payload = event["payload"]
             if not 0 < payload.get("start_ns", 0) < payload.get("end_ns", 0):
                 invalid_kernels += 1
-        if event["source"] == "cupti" and event["event_type"] == "marker":
+        if event["source"] == backend and event["event_type"] == "marker":
             marker_pids.add(event["pid"])
-        if event["source"] == "cupti" and event["event_type"] in ("runtime", "driver"):
+            if backend == 'roctracer':
+                marker = analysis_record(event)['payload']
+                role, _, key = marker['name'].partition('|')
+                if not key or role not in ('exec_start', 'exec_end', 'sample_start', 'sample_end'):
+                    errors.append(f"invalid marker: {marker['name']}")
+                else:
+                    edge = 'start_ns' if role.endswith('_start') else 'end_ns'
+                    marker_edges[key][role].append(marker[edge])
+        if event["source"] == backend and event["event_type"] in ("runtime", "driver"):
             graph_launches += "GraphLaunch" in event["payload"].get("name", "")
         if event["event_type"] == "gpu_phase_span":
             rank = event["payload"].get("ranks", {})
@@ -37,7 +48,7 @@ def validate_capture(session, prompts, required_sources, *, trace_stem="trace"):
         errors.append(f"missing sources: {sorted(missing)}")
     if stats.sessions != {session.name}:
         errors.append(f"unexpected sessions: {sorted(stats.sessions)}")
-    for kind in ("cupti:kernel", "cupti:marker", "monkey_patch:gpu_phase_span"):
+    for kind in (f"{backend}:kernel", f"{backend}:marker", "monkey_patch:gpu_phase_span"):
         if not stats.event_types[kind]:
             errors.append(f"missing {kind}")
     if invalid_kernels:
@@ -63,9 +74,9 @@ def validate_capture(session, prompts, required_sources, *, trace_stem="trace"):
     statuses = json.loads((session / "cupti_off.json").read_text())
     expected_workers = manifest["tp"] * manifest["pp"]
     if len(statuses) != expected_workers or len(kernel_pids) != expected_workers or kernel_pids != marker_pids:
-        errors.append("incomplete per-worker CUPTI kernel/marker coverage")
+        errors.append(f"incomplete per-worker {backend} kernel/marker coverage")
     if manifest["graph"] and not graph_launches:
-        errors.append("Graph mode produced no CUDA Graph launches")
+        errors.append("Graph mode produced no Graph launches")
     if expected_workers > 1:
         expected_ranks = {(tp, pp) for tp in range(manifest["tp"]) for pp in range(manifest["pp"])}
         if ranks != expected_ranks:
@@ -77,7 +88,7 @@ def validate_capture(session, prompts, required_sources, *, trace_stem="trace"):
     for worker, response in statuses.items():
         fields = dict(part.split("=", 1) for part in response.split() if "=" in part)
         if not response.startswith("ok ") or fields.get("state") != "off":
-            errors.append(f"{worker}: CUPTI did not stop and drain")
+            errors.append(f"{worker}: {backend} did not stop and drain")
         for key in ("ring_dropped", "zmq_dropped", "cupti_dropped"):
             if fields.get(key) != "0":
                 errors.append(f"{worker}: {key}={fields.get(key, 'missing')}")
@@ -105,11 +116,29 @@ def validate_capture(session, prompts, required_sources, *, trace_stem="trace"):
     if not trace_path.exists():
         trace_path = session / f"{trace_stem}.json"
     complete_count, invalid_complete = 0, False
+    marker_dispatches = 0
     for event in iter_trace_events(trace_path):
         if event.get("ph") != "X":
             continue
         complete_count += 1
+        if backend == "roctracer" and event.get("cat", "").startswith("request_dispatch_"):
+            args = event["args"]
+            key = args.get('dispatch_key')
+            roles = marker_edges[key]
+            starts = roles['exec_start'] + roles['sample_start']
+            ends = roles['exec_end'] + roles['sample_end']
+            if args.get("start_source") != "gpu_marker" or args.get("end_source") != "gpu_marker":
+                errors.append(f"{key}: missing device marker boundaries")
+            elif not starts or not ends or (min(starts), max(ends)) != (
+                    args.get('gpu_marker_start_ns'), args.get('gpu_marker_end_ns')):
+                errors.append(f"{key}: request window disagrees with raw DCU markers")
+            elif any(len(roles[phase + '_start']) != len(roles[phase + '_end']) for phase in ('exec', 'sample')):
+                errors.append(f"{key}: unpaired DCU markers")
+            else:
+                marker_dispatches += 1
         invalid_complete |= (not math.isfinite(event["ts"]) or not math.isfinite(event["dur"]) or event["dur"] < 0)
+    if backend == "roctracer" and not marker_dispatches:
+        errors.append("no request dispatches with DCU marker boundaries")
     if not complete_count or invalid_complete:
         errors.append("invalid or empty Perfetto intervals")
     return {"passed": not errors, "errors": errors, "trace_stem": trace_stem, "sources": dict(stats.sources),
@@ -117,5 +146,5 @@ def validate_capture(session, prompts, required_sources, *, trace_stem="trace"):
             "required_sources": sorted(required_sources), "producer_dropped": drops,
             "cupti_stop_status": statuses, "ebpf_status": ebpf_stats,
             "graph_launches": graph_launches, "kernel_worker_pids": sorted(kernel_pids),
-            "phase_ranks": sorted(ranks),
+            "phase_ranks": sorted(ranks), "marker_dispatches": marker_dispatches,
             "perfetto_complete_events": complete_count}

@@ -6,8 +6,8 @@ import re
 
 def check_version():
     version = importlib.metadata.version("vllm")
-    if not re.match(r"^0\.20\.", version):
-        raise RuntimeError(f"de_latency requires vLLM 0.20.x; found {version}")
+    if not re.match(r"^0\.(20\.|18\.1\+.*dtk)", version):
+        raise RuntimeError(f"de_latency requires vLLM 0.20.x or HCU 0.18.1 DTK; found {version}")
     return version
 
 

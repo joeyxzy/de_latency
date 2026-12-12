@@ -20,9 +20,9 @@ def parser():
     commands = cli.add_subparsers(dest="command", required=True)
     serve = commands.add_parser("serve", help="start your vLLM server and collector, not a benchmark")
     serve.add_argument("--session", type=Path, required=True, help="new capture directory (never reused)")
-    serve.add_argument("--gpu", "--gpus", help="CUDA_VISIBLE_DEVICES; omitted = inherit your environment")
+    serve.add_argument("--gpu", "--gpus", help="HIP_VISIBLE_DEVICES; omitted = inherit your environment")
     serve.add_argument("--python", choices=("on", "off"), default="on", dest="python_capture")
-    serve.add_argument("--cupti", choices=("on", "off"), default="on")
+    serve.add_argument("--cupti", "--roctracer", choices=("on", "off"), default="on")
     serve.add_argument("--startup-timeout", type=float, default=1800)
     serve.add_argument("server_args", nargs=argparse.REMAINDER, help="-- MODEL [original vLLM serve options]")
     ebpf = commands.add_parser("ebpf", help="attach only the eBPF monitor; sudo is requested if necessary")
@@ -58,7 +58,7 @@ def serve(args):
     manifest = {"mode": "serve", "session_id": session.name, "status": "starting",
                 "server_args": arguments, "server_command": command,
                 "python_capture": args.python_capture == "on", "cupti_capture": args.cupti == "on",
-                "gpu": env.get("CUDA_VISIBLE_DEVICES"), "supervisor_pid": os.getpid(),
+                "gpu": env.get("HIP_VISIBLE_DEVICES"), "supervisor_pid": os.getpid(),
                 "supervisor_start": process_identity(os.getpid()), "started_ns": time.time_ns()}
     write_json(session / "manifest.json", manifest)
     requested_stop = False
@@ -75,7 +75,7 @@ def serve(args):
     returncode = 0
     on_responses = {}
     print(f"[de-latency] session: {session}", flush=True)
-    print(f"[de-latency] Python={args.python_capture}, CUPTI={args.cupti}; no benchmark is started", flush=True)
+    print(f"[de-latency] Python={args.python_capture}, ROCTracer={args.cupti}; no benchmark is started", flush=True)
     try:
         proc = subprocess.Popen(command, env=env, start_new_session=True)
         manifest.update(controller_pid=proc.pid, controller_start=process_identity(proc.pid))
@@ -90,7 +90,7 @@ def serve(args):
                     paths = control_paths(session, "cupti", worker_only=args.python_capture == "on")
                     if not paths or (args.python_capture == "on" and len(paths) < expected_workers):
                         if time.monotonic() > deadline:
-                            raise TimeoutError("server is healthy but no CUPTI control sockets were discovered")
+                            raise TimeoutError("server is healthy but no ROCTracer control sockets were discovered")
                         time.sleep(0.2)
                         continue
                     # Record each successful enable so cleanup also covers partial failures.
@@ -123,7 +123,7 @@ def serve(args):
             try:
                 responses.update(control_many([path], "off"))
             except (OSError, RuntimeError) as exc:
-                errors.append(f"CUPTI final status unavailable: {exc}")
+                errors.append(f"ROCTracer final status unavailable: {exc}")
         if args.cupti == "on":
             write_json(session / "cupti_off.json", responses)
             for name, response in responses.items():

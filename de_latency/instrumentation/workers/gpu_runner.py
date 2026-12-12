@@ -124,6 +124,7 @@ def install_runner(module, version):
     apply_method_patch(cls, "sample_tokens", sample)
 
 
+@register_hook("vllm_hcu.v1.hcu_model_runner")
 @register_hook("vllm.v1.worker.gpu_model_runner")
 def patch_gpu_model_runner(module):
     install_runner(module, version=1)

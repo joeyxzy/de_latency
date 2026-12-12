@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "de-latency"
 version = "0.3.0"
-description = "Joint Python/CUPTI/eBPF latency attribution for vLLM 0.20"
+description = "Joint Python/ROCTracer/eBPF latency attribution for vLLM on Hygon DCU"
 requires-python = ">=3.10"
 dependencies = ["pyzmq>=25", "ijson>=3.2"]
 

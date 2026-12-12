@@ -1,15 +1,23 @@
 # 常用指令：Qwen3-32B / QPS=2
 
-以下命令在仓库根目录、`vllm-0200` 环境执行。服务、eBPF、客户端和分析分别运行；工具不替你发请求。
+以下命令在仓库根目录、海光 DTK + vLLM 环境执行。服务、eBPF、客户端和分析分别运行；工具不替你发请求。多卡配置是示例，首次建议先跑单卡自动验收。
 
 ## 0. 首次安装或更新依赖
 
 ```bash
-cd /home/joeyxzy/de_latency/de_latency
-conda activate vllm-0200
 pip install -e .
 make -j4
 ```
+
+单卡自动验收（会启动和停止服务、发送请求，使用新的 session 目录）：
+
+```bash
+python benchmarks/validate.py --model /model --gpu 3 \
+  --session bench_results/hcu-check --prompts 4 --input-len 32 --output-len 8 \
+  --gpu-memory-utilization 0.15
+```
+
+`/model` 替换成实际模型路径。默认开启 eBPF；仅验证 Python 和 ROCTracer 可加 `--ebpf off`。`validation.json` 中的 `marker_dispatches` 按请求计数，多个请求可共享一个批次。自动验收按 `dispatch_key` 从原始 Marker 复算起止边界，出现 Worker 或 Scheduler 回退即失败。原始数据在 `events.log`，采集器在服务就绪后才开启设备记录。
 
 之后使用 `de-latency`。未注册 console 命令时可使用 `python -m de_latency` 替代。每个终端都使用同一个 Python 环境。
 
@@ -33,9 +41,9 @@ de-latency serve --session bench_results/qps2-01 --gpu 0,1,2,3 -- \
   --no-enable-prefix-caching
 ```
 
-默认开启 Python hooks 和 CUPTI 全量活动输出（仍保留既有查询过滤规则），collector 自动启动。等 `[de-latency] READY` 后再发请求。不需要 export；`--` 后的服务参数原样透传。
+默认开启 Python hooks 和 ROCTracer 全量活动输出（保留查询过滤规则），collector 自动启动。等 `[de-latency] READY` 后再发请求。不需要 export；`--` 后的服务参数原样透传。
 
-若需要关闭组件，在 `--` **之前**加 `--python off` 或 `--cupti off`。这不是概览开关；关闭组件会失去相应来源，影响完整逐请求归因。导出概览不需要关闭任何采集源。
+若需要关闭组件，在 `--` **之前**加 `--python off` 或 `--roctracer off`。关闭组件会失去相应来源，影响完整逐请求归因。导出概览不需要关闭任何采集源。
 
 ## 2. 可选：独立 eBPF，终端 B
 
@@ -43,7 +51,7 @@ de-latency serve --session bench_results/qps2-01 --gpu 0,1,2,3 -- \
 de-latency ebpf --session bench_results/qps2-01
 ```
 
-需要时仅为 monitor 请求 sudo；服务和 collector 不以 root 运行。等 `eBPF Tracer Running` 后再执行三路实验。若不启动它，本轮只有 Python+CUPTI，没有 eBPF OS 等待归因。
+需要时仅为 monitor 请求 sudo。等 `eBPF Tracer Running` 后再执行三路实验。若不启动它，本轮只有 Python+ROCTracer，没有 eBPF OS 等待归因。
 
 ## 3. 原 benchmark：终端 C
 
@@ -60,7 +68,7 @@ python benchmarks/run_baseline_client.py \
   --result-dir results/qps2
 ```
 
-本轮请求全部结束后，在 **终端 A 按 Ctrl+C**，等待 serve 完全退出。CUPTI、Python、独立 eBPF 和 collector 会按顺序停止/排空，不需要手动操作各 worker。
+本轮请求全部结束后，在 **终端 A 按 Ctrl+C**，等待 serve 完全退出。ROCTracer、Python、独立 eBPF 和 collector 会按顺序停止/排空，不需要手动操作各 worker。
 
 ## 4. 分析：默认全量、默认 gzip
 
@@ -122,7 +130,7 @@ de-latency analyze bench_results/qps2-01 \
 ```bash
 env -u LD_PRELOAD -u PYTHONPATH \
   DE_LATENCY_DISABLE_SITECUSTOMIZE=1 \
-  CUDA_VISIBLE_DEVICES=0,1,2,3 \
+  HIP_VISIBLE_DEVICES=0,1,2,3 \
   vllm serve ~/models/Qwen3-32B \
     --served-model-name qwen3-32b \
     --host 127.0.0.1 \

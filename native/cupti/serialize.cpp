@@ -16,9 +16,14 @@ bool serialize_record(const UnifiedTraceRecord *r, const char *type, int64_t off
     const char *session = std::getenv("DE_LATENCY_SESSION_ID");
     integer(event, "schema_version", 2);
     text(event, "session_id", session ? session : "default");
+#ifdef DE_DCU
+    text(event, "source", "roctracer");
+    text(event, "clock_domain", "monotonic");
+#else
     text(event, "source", "cupti");
-    text(event, "event_type", type);
     text(event, "clock_domain", "cupti");
+#endif
+    text(event, "event_type", type);
     integer(event, "clock_offset_ns", offset);
     integer(event, "timestamp_ns", r->end_ns);
     integer(event, "pid", r->pid);
@@ -35,22 +40,32 @@ bool serialize_record(const UnifiedTraceRecord *r, const char *type, int64_t off
         text(p, "name", r->name[0] ? r->name : type);
     } else {
         integer(p, "deviceId", r->deviceId);
+#ifndef DE_DCU
         integer(p, "contextId", r->contextId);
+#endif
         integer(p, "streamId", r->streamId);
         if (r->type == RECORD_TYPE_MEMCPY) {
             text(p, "copyKind", r->name);
             integer(p, "runtimeCorrelationId", r->memcpy_runtimeCorrelationId);
         } else if (r->type == RECORD_TYPE_MEMSET) {
+#ifndef DE_DCU
             integer(p, "value", r->memset_value);
+#endif
         } else {
             text(p, "name", r->name);
         }
-        if (r->type == RECORD_TYPE_KERNEL) {
-            integer(p, "gridX", r->gridX); integer(p, "gridY", r->gridY); integer(p, "gridZ", r->gridZ);
-            integer(p, "blockX", r->blockX); integer(p, "blockY", r->blockY); integer(p, "blockZ", r->blockZ);
-            integer(p, "staticSharedMemory", r->staticSharedMemory);
-            integer(p, "dynamicSharedMemory", r->dynamicSharedMemory);
-        }
+    }
+    if (r->has_memory_args) {
+        integer(p, "bytes", r->bytes);
+        if (r->has_memory_args == 2) integer(p, "value", r->memset_value);
+    }
+    if (r->gridX) {
+        integer(p, "gridX", r->gridX); integer(p, "gridY", r->gridY); integer(p, "gridZ", r->gridZ);
+        integer(p, "blockX", r->blockX); integer(p, "blockY", r->blockY); integer(p, "blockZ", r->blockZ);
+#ifndef DE_DCU
+        integer(p, "staticSharedMemory", r->staticSharedMemory);
+#endif
+        integer(p, "dynamicSharedMemory", r->dynamicSharedMemory);
     }
     json_object_object_add(event, "payload", p);
     const char *json = json_object_to_json_string_ext(event, JSON_C_TO_STRING_PLAIN);

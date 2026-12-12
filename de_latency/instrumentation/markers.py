@@ -1,4 +1,4 @@
-"""Optional GPU batch markers exported by the preloaded CUPTI library."""
+"""Batch markers on the current PyTorch stream (also named cuda_stream on HIP)."""
 import ctypes
 import logging
 import os

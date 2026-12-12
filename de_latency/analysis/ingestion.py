@@ -203,7 +203,8 @@ def load_log(input_file) -> LogData:
                     # 可作为稳定的 mono->wall 对齐样本。
                     worker_span_mono_to_wall_offsets.append(emit_wall_ns - end_mono_ns)
 
-        elif src == 'cupti':
+        elif src in ('cupti', 'roctracer'):
+            payload['backend'] = src
             corr_id = payload.get('correlationId')
             pid = to_int(payload.get("pid"))
             start_ns = to_ns(payload.get("start_ns"))

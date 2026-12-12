@@ -7,14 +7,16 @@ CUDA_LIB_DIR ?= $(firstword $(wildcard $(CUDA_TARGET_DIR)/lib) $(wildcard $(CUDA
 CUPTI_INCLUDE_DIR ?= $(firstword $(wildcard $(CUPTI_INSTALL_PATH)/include) $(wildcard $(CUDA_TARGET_DIR)/include))
 CUPTI_LIB_DIR ?= $(firstword $(wildcard $(CUPTI_INSTALL_PATH)/lib64) $(wildcard $(CUDA_TARGET_DIR)/lib))
 NVCC ?= $(CUDA_INSTALL_PATH)/bin/nvcc
-BPF_CLANG ?= clang
+DTK_HOME ?= /opt/dtk
+HIPCC ?= $(DTK_HOME)/bin/hipcc
+BPF_CLANG ?= /usr/bin/clang
 BUILD_DIR := build
 ZMQ_INCLUDE_DIR ?=
 ZMQ_LIB_PATH ?= $(or $(shell pkg-config --variable=libdir libzmq 2>/dev/null),$(patsubst %/,%,$(dir $(realpath $(shell $(CC) -print-file-name=libzmq.so)))))
 JSONC_LIB_PATH ?= $(or $(shell pkg-config --variable=libdir json-c 2>/dev/null),$(patsubst %/,%,$(dir $(realpath $(shell $(CC) -print-file-name=libjson-c.so)))))
 NATIVE_INCLUDE := native/include
 LIBBPF_DIR := third_party/libbpf
-LIBBPF_LIB ?= $(firstword $(wildcard /usr/lib/libbpf.so) $(wildcard /usr/lib/x86_64-linux-gnu/libbpf.so) $(wildcard $(LIBBPF_DIR)/lib/libbpf.so))
+LIBBPF_LIB ?= -lbpf
 CPPFLAGS += -I$(NATIVE_INCLUDE) -I$(LIBBPF_DIR)/include $(shell pkg-config --cflags libzmq json-c 2>/dev/null)
 CPPFLAGS += $(if $(ZMQ_INCLUDE_DIR),-I$(ZMQ_INCLUDE_DIR))
 CFLAGS ?= -O2 -g -Wall
@@ -41,7 +43,7 @@ build/sched_latency.skel.h: build/sched_latency.bpf.o
 	mv $@.tmp $@
 
 build/ebpf_monitor: native/ebpf/sched_latency.c $(NATIVE_INCLUDE)/sched_event.h build/sched_latency.skel.h Makefile | build
-	$(CC) $(CPPFLAGS) -Ibuild $(CFLAGS) $< -o $@ $(EXTRA_LIBS) $(LIBBPF_LIB) -lelf -lz $(ZMQ_JSON_LIBS) -Wl,-rpath,'$$ORIGIN/../$(LIBBPF_DIR)/lib'
+	$(CC) $(CPPFLAGS) -Ibuild $(CFLAGS) $< -o $@ $(EXTRA_LIBS) $(LIBBPF_LIB) -lelf -lz $(ZMQ_JSON_LIBS)
 
 build/serialize.o: native/cupti/serialize.cpp native/cupti/serialize.h $(NATIVE_INCLUDE)/tracer_comm.h Makefile | build
 	$(CXX) $(CPPFLAGS) -std=c++17 -O2 -g -fPIC -MMD -MP -c $< -o $@
@@ -52,8 +54,18 @@ build/cupti_%.o: native/cupti/%.cpp native/cupti/transport.h native/cupti/suppor
 build/cupti_markers.o: native/cupti/markers.cu native/cupti/markers.h Makefile | build
 	$(NVCC) -std=c++17 -Xcompiler -fPIC -c $< -o $@
 
-build/libtracer.so: native/cupti/tracer.cu native/cupti/serialize.h native/cupti/transport.h native/cupti/support.h native/cupti/control_server.h native/cupti/activity.h native/cupti/markers.h $(NATIVE_INCLUDE)/tracer_comm.h build/serialize.o build/cupti_support.o build/cupti_transport.o build/cupti_control_server.o build/cupti_activity.o build/cupti_markers.o Makefile | build
+build/libtracer_cuda.so: native/cupti/tracer.cpp native/cupti/serialize.h native/cupti/transport.h native/cupti/support.h native/cupti/control_server.h native/cupti/activity.h native/cupti/markers.h $(NATIVE_INCLUDE)/tracer_comm.h build/serialize.o build/cupti_support.o build/cupti_transport.o build/cupti_control_server.o build/cupti_activity.o build/cupti_markers.o Makefile | build
 	$(NVCC) $(CPPFLAGS) -I"$(CUDA_INCLUDE_DIR)" -I"$(CUPTI_INCLUDE_DIR)" -std=c++17 -shared -Xcompiler -fPIC -o $@ $< build/serialize.o build/cupti_support.o build/cupti_transport.o build/cupti_control_server.o build/cupti_activity.o build/cupti_markers.o -L"$(CUPTI_LIB_DIR)" -L"$(CUDA_LIB_DIR)" -Xlinker -rpath -Xlinker "$(CUPTI_LIB_DIR)" -Xlinker -rpath -Xlinker "$(CUDA_LIB_DIR)" $(NVCC_EXTRA_LIBS) -lcupti -lcuda $(ZMQ_JSON_LIBS)
+
+DCU_FLAGS = $(CPPFLAGS) -Inative/cupti -I$(DTK_HOME)/include -D__HIP_PLATFORM_AMD__ -DDE_DCU -std=c++17 -O2 -fPIC -pthread -MMD -MP
+build/dcu_%.o: native/dcu/%.cpp Makefile | build
+	$(CXX) $(DCU_FLAGS) -c $< -o $@
+build/dcu_%.o: native/cupti/%.cpp Makefile | build
+	$(CXX) $(DCU_FLAGS) -c $< -o $@
+build/dcu_markers.o: native/dcu/markers.hip native/dcu/activity.h native/cupti/activity.h Makefile | build
+	$(HIPCC) -std=c++17 -fPIC -c $< -o $@
+build/libtracer.so: $(addprefix build/dcu_,tracer.o activity.o markers.o support.o transport.o control_server.o serialize.o)
+	$(CXX) -shared -o $@ $^ $(EXTRA_LIBS) -L$(DTK_HOME)/lib -Wl,-rpath,$(DTK_HOME)/lib -lroctracer64 -lgalaxyhip -pthread $(ZMQ_JSON_LIBS)
 
 clean:
 	rm -rf build

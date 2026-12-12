@@ -12,7 +12,7 @@ from .gpu_monitor import monitor_gpu
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", default=os.getenv("DE_LATENCY_MODEL"))
-    parser.add_argument("--gpu", default=os.getenv("CUDA_VISIBLE_DEVICES", "0"))
+    parser.add_argument("--gpu", default=os.getenv("HIP_VISIBLE_DEVICES", "0"))
     parser.add_argument("--tp", type=int, default=1)
     parser.add_argument("--pp", type=int, default=1)
     parser.add_argument("--counts", default="1,2,3,4,8")

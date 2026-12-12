@@ -1,5 +1,6 @@
 """Tracing boundaries inside the vLLM 0.20 generate-consume lifecycle."""
 import asyncio
+import inspect
 from functools import wraps
 import logging
 import os
@@ -19,6 +20,7 @@ def install(cls):
     from vllm.v1.engine.async_llm import STREAM_FINISHED, InputStreamError
     from vllm.v1.engine.exceptions import EngineDeadError, EngineGenerateError
     original = cls.generate
+    add_params = inspect.signature(cls.add_request).parameters
 
     @wraps(original)
     async def generate(self, *args, **kwargs):
@@ -47,7 +49,7 @@ def install(cls):
             tokens = bind_request_context(rid, name)
             try:
                 queue = await self.add_request(rid, values["prompt"], values["sampling_params"],
-                    **{key: value for key, value in values.items() if key not in ("request_id", "prompt", "sampling_params")})
+                    **{key: value for key, value in values.items() if key in add_params and key not in ("request_id", "prompt", "sampling_params")})
                 internal = getattr(queue, "request_id", rid)
                 if internal and str(internal) != str(rid):
                     remember_request_name(internal, name)
