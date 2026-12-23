@@ -9,7 +9,7 @@ import sys
 import time
 
 from .runtime.session import (
-    ROOT, check_port, control_many, control_paths, health_url, healthy,
+    ROOT, add_capture_mode, check_port, control_many, control_paths, health_url, healthy,
     option_value, process_identity, read_state, session_active, session_environment,
     vllm_arguments, wait_monitor, write_json,
 )
@@ -23,6 +23,7 @@ def parser():
     serve.add_argument("--gpu", "--gpus", help="HIP_VISIBLE_DEVICES; omitted = inherit your environment")
     serve.add_argument("--python", choices=("on", "off"), default="on", dest="python_capture")
     serve.add_argument("--cupti", "--roctracer", choices=("on", "off"), default="on")
+    add_capture_mode(serve)
     serve.add_argument("--startup-timeout", type=float, default=1800)
     serve.add_argument("server_args", nargs=argparse.REMAINDER, help="-- MODEL [original vLLM serve options]")
     ebpf = commands.add_parser("ebpf", help="attach only the eBPF monitor; sudo is requested if necessary")
@@ -52,12 +53,13 @@ def serve(args):
         raise ValueError(f"native artifacts missing: run make in {ROOT}")
     session.mkdir(parents=True, exist_ok=False)
     env = session_environment(session, python_enabled=args.python_capture == "on",
-                              cupti_enabled=args.cupti == "on", gpu=args.gpu)
+                              cupti_enabled=args.cupti == "on", gpu=args.gpu, capture_mode=args.capture_mode)
     # The service command is unchanged except for the instrumentation bootstrap.
     command = [str(controller), sys.executable, "-m", "de_latency.instrumentation.launch", *arguments]
     manifest = {"mode": "serve", "session_id": session.name, "status": "starting",
                 "server_args": arguments, "server_command": command,
                 "python_capture": args.python_capture == "on", "cupti_capture": args.cupti == "on",
+                "capture_mode": args.capture_mode,
                 "gpu": env.get("HIP_VISIBLE_DEVICES"), "supervisor_pid": os.getpid(),
                 "supervisor_start": process_identity(os.getpid()), "started_ns": time.time_ns()}
     write_json(session / "manifest.json", manifest)
@@ -75,7 +77,7 @@ def serve(args):
     returncode = 0
     on_responses = {}
     print(f"[de-latency] session: {session}", flush=True)
-    print(f"[de-latency] Python={args.python_capture}, ROCTracer={args.cupti}; no benchmark is started", flush=True)
+    print(f"[de-latency] Python={args.python_capture}, ROCTracer={args.cupti}, capture_mode={args.capture_mode}", flush=True)
     try:
         proc = subprocess.Popen(command, env=env, start_new_session=True)
         manifest.update(controller_pid=proc.pid, controller_start=process_identity(proc.pid))

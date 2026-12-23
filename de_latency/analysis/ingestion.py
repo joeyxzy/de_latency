@@ -18,6 +18,8 @@ class LogData:
     diagnostics: LogDiagnostics
     eager_kernels: list
     ebpf_sched_latency_events: list
+    ebpf_blocked_events: list
+    dcu_offsets: dict
     enginecore_loop_events: list
     eventloop_thread_tids: set
     execute_model_span: list
@@ -64,6 +66,8 @@ def load_log(input_file) -> LogData:
     execute_model_span = []
     worker_span_mono_to_wall_offsets = []
     ebpf_sched_latency_events = []
+    ebpf_blocked_events = []
+    dcu_offsets = {}
     req_name_map = {}
     req_id_aliases = {}
     
@@ -205,6 +209,8 @@ def load_log(input_file) -> LogData:
 
         elif src in ('cupti', 'roctracer'):
             payload['backend'] = src
+            if src == 'roctracer' and entry.get('clock_offset_ns') is not None:
+                dcu_offsets[payload.get('pid')] = entry['clock_offset_ns']
             corr_id = payload.get('correlationId')
             pid = to_int(payload.get("pid"))
             start_ns = to_ns(payload.get("start_ns"))
@@ -237,6 +243,8 @@ def load_log(input_file) -> LogData:
         elif src == 'ebpf':
             if etype == 'sched_latency':
                 ebpf_sched_latency_events.append(payload)
+            elif etype == 'cpu_blocked':
+                ebpf_blocked_events.append(payload)
 
     if len(diagnostics.sessions) > 1:
         raise ValueError("multiple sessions in one log; analyze each session separately")
@@ -353,6 +361,11 @@ def load_log(input_file) -> LogData:
         v = to_ns(ev.get("payload", {}).get("timestamp_ns"))
         if v is not None and v > 0:
             TRACE_TS_ORIGIN_NS = v if TRACE_TS_ORIGIN_NS is None or v < TRACE_TS_ORIGIN_NS else TRACE_TS_ORIGIN_NS
+    # Device activity may precede the first retained host API (e.g. a launch
+    # already in flight when capture starts). Do not clip it at export.
+    if eager_kernels:
+        first_device = min(to_ns(k["start_ns"]) for k in eager_kernels)
+        TRACE_TS_ORIGIN_NS = min(TRACE_TS_ORIGIN_NS or first_device, first_device)
     if TRACE_TS_ORIGIN_NS:
         print(f"Trace time origin (wall ns): {TRACE_TS_ORIGIN_NS}")
 
@@ -401,6 +414,8 @@ def load_log(input_file) -> LogData:
         diagnostics=diagnostics,
         eager_kernels=eager_kernels,
         ebpf_sched_latency_events=ebpf_sched_latency_events,
+        ebpf_blocked_events=ebpf_blocked_events,
+        dcu_offsets=dcu_offsets,
         enginecore_loop_events=enginecore_loop_events,
         eventloop_thread_tids=eventloop_thread_tids,
         execute_model_span=execute_model_span,

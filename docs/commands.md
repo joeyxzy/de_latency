@@ -23,6 +23,32 @@ python benchmarks/validate.py --model /model --gpu 3 \
 
 ## 1. 插桩服务：终端 A
 
+在 `-- MODEL` 前指定 `--capture-mode request|operator|full`，也可用 `DE_LATENCY_CAPTURE_MODE` 设置默认值。优先级为命令行 > 环境变量 > `operator`。`serve` 和 `benchmarks/validate.py` 由模式统一选择活动域，不继承底层 `TRACER_CUPTI_ACTIVITY_KINDS` 过滤。`manifest.json` 中的 `capture_mode` 是启动模式；控制接口的 `status` 和 `cupti_off.json` 返回当前或结束模式。
+
+```bash
+# 默认 operator：保留普通算子、HIP 调用、设备内存活动和 Marker，关闭 HSA API
+python -m de_latency serve --session bench_results/ops --gpu 0 -- /model
+# 仅请求标记：在上面的 -- 前添加 --capture-mode request
+# 另采 HSA API：在上面的 -- 前添加 --capture-mode full
+
+# 按 PID 切换（socket 路径取自当前 session）
+python -m de_latency.runtime.cupti_cli --socket-path "$SOCKET" capture-mode full
+# 按 session 切换所有已发现的设备进程并查看状态
+python -m de_latency.runtime.control_cli status --tool roctracer \
+  --state-file bench_results/ops/control.state --capture-mode operator
+```
+
+运行中切换会先同步设备、结束上一段采集再重新启用。建议在两轮请求之间切换，避免跨切换点的请求缺少边界。停止状态下切换只更新配置。
+
+单卡 PIECEWISE 长负载可在启动服务前设置以下缓冲参数。这是 Qwen3-0.6B、1024 入 / 16 出、并发 6、1000 请求含 HSA 的实测配置，队列按记录数计，多进程可能占用数 GB 主机内存。镜像中的 `msgspec` 用于加速 Collector 解码，未安装时回退到标准库。
+
+```bash
+export TRACER_RING_RECORDS=4194304 TRACER_ZMQ_SNDHWM=3000000
+export TRACER_ZMQ_RCVHWM=12000000 TRACER_ZMQ_LINGER_MS=115000
+```
+
+DTK 26.04 的 Graph 回放记录可能返回乱码名称。工具在单流捕获时记录 HIP launch 的名称和几何参数，在正常停止时按 `hipGraphLaunch` 关联 ID 和设备开始时间排序，数量相同才按捕获顺序赋名。时间来自设备 Activity。多流、动态图更新等不保证顺序，无法匹配的记录保留为 `unresolved_graph_kernel`。请等服务排空后查看 `cupti.log` 中的 `graph launches`、`unresolved`，以及 `cupti_off.json` 的丢弃计数和 `events.log.stats.json` 的无效事件计数。扩容只能吸收有限积压，持续高负载需按实际吞吐量调整采集时长。
+
 先确认 GPU 可用、8000 端口没有旧服务。`bench_results/qps2-01` 必须不存在，重复实验请修改 session 名称；不能复用已有的 `bench_results/qps2`。
 
 ```bash
@@ -52,6 +78,13 @@ de-latency ebpf --session bench_results/qps2-01
 ```
 
 需要时仅为 monitor 请求 sudo。等 `eBPF Tracer Running` 后再执行三路实验。若不启动它，本轮只有 Python+ROCTracer，没有 eBPF OS 等待归因。
+
+开启 Python 时，`SESSION/targets` 中数字为 Worker PID（跟踪主线程），`tid:` 为额外注册的 EngineCore 主循环、模型执行线程或 API asyncio 事件循环。按实际事件动态发现并按 TID 去重，不扫描所有 HIP 后台线程。关闭 Python 时仅扫描服务进程树的主线程。
+
+照常执行 `de-latency analyze SESSION`，在主 `trace.json.gz` 中查看：
+
+- `Off-CPU (eBPF)` 按角色和 TID 展示 `Sleep`、`Wakeup`、`Preempt`、`Unknown`。只有 Runnable 等待（Wakeup、Preempt）参与请求 OS Delay。新版保留 ≤5 µs 的调度事件，按 Linux 6.8 的 R+ 位识别抢占。Sleep 不区分锁、同步或 I/O。
+- `trace.summary.json` 的 `cpu_threads` 按线程汇总整轮观测到的各类等待时间。可在 `ebpf.stats.json` 检查丢失情况。没有观察到切出不代表一直在做有效计算。旧日志无法补回未采集的睡眠。
 
 ## 3. 原 benchmark：终端 C
 
@@ -95,7 +128,7 @@ de-latency analyze bench_results/qps2-01 --overview
 | `trace.alignment.json` | 时钟对齐调试视图 |
 | `trace.compute_breakdown_requests/index.html` | 逐请求图表 |
 
-小型数值 sidecar 保持普通 JSON，方便读取和比较。两个 `.json.gz` 时间线都可拖入 Perfetto；全量 gzip 的事件数没有减少，浏览器仍可能需要大量内存。概览只是显示过滤，不是 markers-only 采集。
+小型数值 sidecar 保持普通 JSON，方便读取和比较。两个 `.json.gz` 时间线都可拖入 Perfetto；全量 gzip 的事件数没有减少，浏览器仍可能需要大量内存。概览只过滤显示，不改变采集模式。
 
 ## 5. 已有大文件：只补概览，不重新分析日志
 

@@ -2,9 +2,32 @@
 #include <json-c/json.h>
 #include <cstdlib>
 #include <cstring>
+#include <cstdio>
+#include <cinttypes>
 
 bool serialize_record(const UnifiedTraceRecord *r, const char *type, int64_t offset,
                       uint64_t dropped, char *buffer, size_t capacity) {
+    const char *session = std::getenv("DE_LATENCY_SESSION_ID");
+    if (!session) session = "default";
+#ifdef DE_DCU
+    // HIP/HSA calls dominate the stream. Avoid building a json-c object tree
+    // for the fixed schema; use the general encoder for escaped strings.
+    auto plain = [](const char *s) {
+        for (; *s; ++s) if (*s < ' ' || *s == '"' || *s == '\\') return false;
+        return true;
+    };
+    if ((r->type == RECORD_TYPE_DRIVER || r->type == RECORD_TYPE_RUNTIME) &&
+        !r->gridX && !r->has_memory_args && plain(session) && plain(r->name)) {
+        int size = snprintf(buffer, capacity,
+            R"({"schema_version":2,"session_id":"%s","source":"roctracer","clock_domain":"monotonic","event_type":"%s","clock_offset_ns":%)" PRId64
+            R"(,"timestamp_ns":%)" PRIu64 R"(,"pid":%u,"tid":%u,"producer_dropped":%)" PRIu64
+            R"(,"payload":{"pid":%u,"tid":%u,"type":"%s","start_ns":%)" PRIu64 R"(,"end_ns":%)" PRIu64
+            R"(,"correlationId":%)" PRIu64 R"(,"cbid":%u,"name":"%s"}})",
+            session, type, offset, r->end_ns, r->pid, r->tid, dropped, r->pid, r->tid, type,
+            r->start_ns, r->end_ns, r->correlationId, r->cbid, r->name[0] ? r->name : type);
+        return size > 0 && size_t(size) < capacity;
+    }
+#endif
     json_object *event = json_object_new_object();
     json_object *p = json_object_new_object();
     auto text = [](json_object *o, const char *k, const char *v) {
@@ -13,9 +36,8 @@ bool serialize_record(const UnifiedTraceRecord *r, const char *type, int64_t off
     auto integer = [](json_object *o, const char *k, int64_t v) {
         json_object_object_add(o, k, json_object_new_int64(v));
     };
-    const char *session = std::getenv("DE_LATENCY_SESSION_ID");
     integer(event, "schema_version", 2);
-    text(event, "session_id", session ? session : "default");
+    text(event, "session_id", session);
 #ifdef DE_DCU
     text(event, "source", "roctracer");
     text(event, "clock_domain", "monotonic");

@@ -46,6 +46,19 @@ class SessionCliTests(unittest.TestCase):
                     self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "4,5")
                     self.assertEqual(env["PYTHONPATH"].split(os.pathsep)[:2], [str(STARTUP), str(ROOT)])
 
+    def test_capture_mode_precedence_and_isolation(self):
+        args = ["serve", "--session", "runs/test"]
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(cli.parser().parse_args(args).capture_mode, "operator")
+            os.environ["DE_LATENCY_CAPTURE_MODE"] = "request"
+            self.assertEqual(cli.parser().parse_args(args).capture_mode, "request")
+            parsed = cli.parser().parse_args(args + ["--capture-mode", "full", "--", "/model"])
+            env = session_environment("runs/test", capture_mode=parsed.capture_mode,
+                                      base={"TRACER_CUPTI_ACTIVITY_KINDS": "kernel"})
+            self.assertEqual(env["DE_LATENCY_CAPTURE_MODE"], "full")
+            self.assertFalse(env["TRACER_CUPTI_ACTIVITY_KINDS"])
+            self.assertEqual(vllm_arguments(parsed.server_args), ["--model", "/model"])
+
     def test_own_preload_is_not_inherited_by_collector_or_disabled_session(self):
         base = {"LD_PRELOAD": str(ROOT / 'build/libtracer.so') + ':/other/user-library.so'}
         env = session_environment('/tmp/opencode/session', cupti_enabled=False, base=base)

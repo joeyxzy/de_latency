@@ -18,6 +18,8 @@ def validate_capture(session, prompts, required_sources, *, trace_stem="trace"):
     graph_launches = 0
     ranks = set()
     manifest = json.loads((session / "manifest.json").read_text())
+    mode = manifest.get("capture_mode")
+    ordinary_kernels = 0
     for event in iter_log(session / "events.log", stats, strict=True):
         if event["schema_version"] != 2:
             errors.append("non-v2 event in new capture")
@@ -25,6 +27,7 @@ def validate_capture(session, prompts, required_sources, *, trace_stem="trace"):
         if event["source"] == backend and event["event_type"] == "kernel":
             kernel_pids.add(event["pid"])
             payload = event["payload"]
+            ordinary_kernels += not payload.get("name", "").startswith("de_marker:")
             if not 0 < payload.get("start_ns", 0) < payload.get("end_ns", 0):
                 invalid_kernels += 1
         if event["source"] == backend and event["event_type"] == "marker":
@@ -75,7 +78,15 @@ def validate_capture(session, prompts, required_sources, *, trace_stem="trace"):
     expected_workers = manifest["tp"] * manifest["pp"]
     if len(statuses) != expected_workers or len(kernel_pids) != expected_workers or kernel_pids != marker_pids:
         errors.append(f"incomplete per-worker {backend} kernel/marker coverage")
-    if manifest["graph"] and not graph_launches:
+    if mode and backend == "roctracer":
+        if bool(stats.event_types["roctracer:driver"]) != (mode == "full"):
+            errors.append(f"unexpected HSA coverage for {mode}")
+        if mode == "request":
+            if ordinary_kernels or any(stats.event_types[f"roctracer:{k}"] for k in ("runtime", "memcpy", "memset")):
+                errors.append("request mode emitted non-marker activity")
+        elif not ordinary_kernels or not stats.event_types["roctracer:runtime"]:
+            errors.append(f"missing ordinary kernels or HIP calls in {mode}")
+    if manifest["graph"] and mode != "request" and not graph_launches:
         errors.append("Graph mode produced no Graph launches")
     if expected_workers > 1:
         expected_ranks = {(tp, pp) for tp in range(manifest["tp"]) for pp in range(manifest["pp"])}
@@ -87,6 +98,8 @@ def validate_capture(session, prompts, required_sources, *, trace_stem="trace"):
             errors.append("no eBPF scheduling delay attributed to requests")
     for worker, response in statuses.items():
         fields = dict(part.split("=", 1) for part in response.split() if "=" in part)
+        if mode and fields.get("capture_mode") != mode:
+            errors.append(f"{worker}: expected capture_mode={mode}")
         if not response.startswith("ok ") or fields.get("state") != "off":
             errors.append(f"{worker}: {backend} did not stop and drain")
         for key in ("ring_dropped", "zmq_dropped", "cupti_dropped"):

@@ -13,7 +13,6 @@
 #include <zmq.h>
 
 namespace {
-constexpr size_t capacity = 1024 * 1024;
 struct Sender {
     std::mutex mutex;
     std::condition_variable changed;
@@ -83,7 +82,7 @@ void run() {
                 state.changed.wait(lock, [&] { return state.stop || state.head != state.tail; });
                 if (state.head == state.tail && state.stop) break;
                 record = state.ring[state.head];
-                state.head = (state.head + 1) % capacity;
+                state.head = (state.head + 1) % state.ring.size();
                 state.inflight = true;
             }
             send_record(socket, record, retries, retry_us);
@@ -109,7 +108,7 @@ bool transport_start(RecordEncoder encoder) {
     auto &state = sender();
     std::unique_lock<std::mutex> lock(state.mutex);
     if (state.thread.joinable()) return state.ready.load();
-    state.ring.resize(capacity);
+    state.ring.resize(read_env_int("TRACER_RING_RECORDS", 1024 * 1024, 1024, INT_MAX));
     state.encode = encoder;
     state.stop = false;
     state.initialized = false;
@@ -130,7 +129,7 @@ void transport_enqueue(const UnifiedTraceRecord *record) {
     *copy = *record;
     {
         std::lock_guard<std::mutex> lock(state.mutex);
-        size_t next = (state.tail + 1) % capacity;
+        size_t next = (state.tail + 1) % state.ring.size();
         if (next == state.head || state.stop) {
             state.ring_dropped.fetch_add(1);
             free(copy);

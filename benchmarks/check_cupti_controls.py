@@ -43,6 +43,8 @@ def main():
                "TRACER_CUPTI_CONTROL_DIR": str(folder), "TRACER_CUPTI_START_ENABLED": "0",
                "TRACER_DEBUG_LOG_PATH": str(folder / "cupti.log")}
         plain = dict(env)
+        env.pop("DE_LATENCY_CAPTURE_MODE", None)
+        env.pop("TRACER_CUPTI_ACTIVITY_KINDS", None)
         plain.pop("LD_PRELOAD", None)
         worker = collector = None
         with (folder / "collector.log").open("w") as output:
@@ -56,11 +58,11 @@ def main():
                 assert worker.stdout.readline().strip() == "ready"
                 path = str(folder / f"de_latency_cupti_{worker.pid}.sock")
 
-                def control(command, state, markers):
+                def control(command, state, mode):
                     response = send_command(path, command, 60)
                     assert response.startswith("ok "), response
                     fields = dict(word.split("=", 1) for word in response.split() if "=" in word)
-                    assert fields["state"] == state and fields["markers_only"] == markers, response
+                    assert fields["state"] == state and fields["capture_mode"] == mode, response
                     for key in ("ring_dropped", "zmq_dropped", "cupti_dropped"):
                         assert fields[key] == "0", response
 
@@ -69,26 +71,27 @@ def main():
                     worker.stdin.flush()
                     assert worker.stdout.readline().strip() == "done"
 
-                control("status", "off", "no")
+                control("status", "off", "operator")
                 # Clients are allowed to disconnect without consuming a reply.
                 for _ in range(3):
                     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
                         client.connect(path)
                         client.sendall(b"status\n")
-                control("status", "off", "no")
-                control("markers_only on", "off", "yes")
-                control("markers_only off", "off", "no")
+                assert send_command(path, "capture_mode invalid", 60).startswith("error=")
+                control("status", "off", "operator")
                 work("disabled")
-                control("on", "on", "no")
+                control("on", "on", "operator")
                 work("normal")
-                control("flush", "on", "no")
-                control("off", "off", "no")
-                control("markers_only on", "off", "yes")
-                control("on", "on", "yes")
+                control("flush", "on", "operator")
+                control("off", "off", "operator")
+                control("capture_mode request", "off", "request")
+                control("on", "on", "request")
                 work("markers")
-                control("markers_only off", "on", "no")
+                control("capture_mode full", "on", "full")
+                work("full")
+                control("capture_mode operator", "on", "operator")
                 work("restored")
-                control("off", "off", "no")
+                control("off", "off", "operator")
                 # An accepted client that never sends must not pin shutdown.
                 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as idle:
                     idle.connect(path)
@@ -100,7 +103,7 @@ def main():
                 stop_process(collector)
         events = list(iter_log(folder / "events.log", strict=True))
         names = {event["payload"].get("name") for event in events if event["event_type"] == "marker"}
-        assert {"normal", "markers", "restored"} <= names and "disabled" not in names, names
+        assert names == {"normal", "markers", "full", "restored"}, names
         assert any(event["event_type"] == "kernel" for event in events)
         assert any(event["event_type"] == "runtime" for event in events)
         if any(event['source'] == 'roctracer' for event in events):

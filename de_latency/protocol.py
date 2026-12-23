@@ -107,6 +107,7 @@ its start/end stay monotonic for OS overlap attribution.
     return {
         "source": event["source"], "event_type": event["event_type"],
         "timestamp_ns": ts, "payload": payload,
+        "clock_offset_ns": event.get("clock_offset_ns"),
     }
 
 

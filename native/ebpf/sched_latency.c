@@ -366,17 +366,18 @@ static int handle_event(void *ctx, void *data, size_t data_sz)
         return 1;
     }
 
-    reason = (e->type == 0) ? "Wakeup" : "Preempt";
+    reason = e->type == 0 ? "Wakeup" : e->type == 1 ? "Preempt" : e->type == 2 ? "Sleep" : "Unknown";
     const char *session = getenv("DE_LATENCY_SESSION_ID");
     struct json_object *session_json = json_object_new_string(session ? session : "default");
     len = snprintf(
         msg,
         sizeof(msg),
         "{\"schema_version\":2,\"session_id\":%s,\"source\":\"ebpf\","
-        "\"event_type\":\"sched_latency\",\"clock_domain\":\"monotonic\","
+        "\"event_type\":\"%s\",\"clock_domain\":\"monotonic\","
         "\"pid\":null,\"tid\":%u,\"producer_dropped\":%llu,\"timestamp_ns\":%llu,"
         "\"payload\":{\"tid\":%u,\"start_ns\":%llu,\"end_ns\":%llu,\"duration_ns\":%llu,\"reason\":\"%s\"}}",
         json_object_to_json_string_ext(session_json, JSON_C_TO_STRING_PLAIN),
+        e->type < 2 ? "sched_latency" : "cpu_blocked",
         (unsigned int)e->tid, send_dropped + skel->bss->ring_dropped + skel->bss->map_dropped,
         (unsigned long long)e->end_ns,
         (unsigned int)e->tid,

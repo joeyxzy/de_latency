@@ -2,6 +2,7 @@
 import argparse
 import sys
 from .socket_client import control_path, send_command
+from .session import CAPTURE_MODES
 
 
 def default_socket_path(pid: int) -> str:
@@ -9,6 +10,8 @@ def default_socket_path(pid: int) -> str:
 
 
 def build_command(args: argparse.Namespace) -> str:
+    if args.command == "capture-mode":
+        return f"capture_mode {args.capture_mode}"
     if args.command == "off" and args.mode == "fast":
         return "off fast"
     return args.command
@@ -21,7 +24,7 @@ def parse_args() -> argparse.Namespace:
     target.add_argument("--socket-path", help="Explicit control socket path.")
     parser.add_argument(
         "command",
-        choices=["status", "on", "off", "flush"],
+        choices=["status", "on", "off", "flush", "capture-mode"],
         help="Control command to send.",
     )
     parser.add_argument(
@@ -31,7 +34,11 @@ def parse_args() -> argparse.Namespace:
         help="Only applies to 'off'.",
     )
     parser.add_argument("--timeout", type=float, default=60.0, help="Socket timeout in seconds (includes graceful drain).")
-    return parser.parse_args()
+    parser.add_argument("capture_mode", nargs="?", choices=CAPTURE_MODES)
+    args = parser.parse_args()
+    if (args.command == "capture-mode") != bool(args.capture_mode):
+        parser.error("use capture-mode {request,operator,full}")
+    return args
 
 
 def main() -> int:

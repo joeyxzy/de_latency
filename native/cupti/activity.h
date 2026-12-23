@@ -4,8 +4,11 @@
 #include <cupti.h>
 #endif
 
+enum class CaptureMode { Request, Operator, Full };
+
 struct ActivityState {
-    std::atomic<bool> enabled{false}, markers_only{false};
+    std::atomic<bool> enabled{false};
+    std::atomic<CaptureMode> mode{CaptureMode::Operator};
     std::atomic<unsigned long long> filtered_queries{0}, driver_dropped{0};
     bool capture_queries = false;
 };

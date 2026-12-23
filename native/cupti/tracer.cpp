@@ -34,6 +34,24 @@ struct Runtime {
 };
 Runtime &runtime() { static Runtime *instance = new Runtime; return *instance; }
 
+const char *mode_name(CaptureMode mode) {
+    if (mode == CaptureMode::Request) return "request";
+    return mode == CaptureMode::Full ? "full" : "operator";
+}
+
+bool parse_mode(const std::string &name, CaptureMode &mode) {
+    for (auto candidate : {CaptureMode::Request, CaptureMode::Operator, CaptureMode::Full}) {
+        if (name == mode_name(candidate)) { mode = candidate; return true; }
+    }
+    return false;
+}
+
+unsigned active_kinds(CaptureMode mode) {
+    unsigned kinds = runtime().kinds;
+    if (mode == CaptureMode::Request) return kinds & kernel_kinds;
+    return mode == CaptureMode::Operator ? kinds & ~Driver : kinds;
+}
+
 #ifdef DE_DCU
 bool set_kinds(unsigned kinds, bool enabled) {
     return configure_dcu(enabled ? kinds : 0);
@@ -112,7 +130,7 @@ bool enable() {
     int64_t left = int64_t(before.tv_sec) * 1000000000LL + before.tv_nsec;
     int64_t right = int64_t(after.tv_sec) * 1000000000LL + after.tv_nsec;
     owner.clock_offset.store(left + (right - left) / 2 - int64_t(timestamp));
-    unsigned kinds = state.markers_only.load() ? owner.kinds & kernel_kinds : owner.kinds;
+    unsigned kinds = active_kinds(state.mode.load());
     if (!set_kinds(kinds, true)) { set_kinds(kinds, false); return false; }
     state.enabled.store(true);
     ++owner.generation;
@@ -124,8 +142,8 @@ std::string status(const char *prefix) {
     auto &state = activity_state();
     char text[512];
     snprintf(text, sizeof(text),
-        "%s state=%s markers_only=%s generation=%llu subscriber=no activity_callbacks=%s pid=%d socket=%s ring_dropped=%llu zmq_dropped=%llu cupti_dropped=%llu filtered_queries=%llu\n",
-        prefix, state.enabled.load() ? "on" : "off", state.markers_only.load() ? "yes" : "no",
+        "%s state=%s capture_mode=%s generation=%llu subscriber=no activity_callbacks=%s pid=%d socket=%s ring_dropped=%llu zmq_dropped=%llu cupti_dropped=%llu filtered_queries=%llu\n",
+        prefix, state.enabled.load() ? "on" : "off", mode_name(state.mode.load()),
         owner.generation, owner.registered ? "yes" : "no", getpid(),
         control_socket_path()[0] ? control_socket_path() : "<disabled>", transport_ring_dropped(),
         transport_send_dropped(), state.driver_dropped.load(), state.filtered_queries.load());
@@ -144,18 +162,21 @@ std::string command(const std::string &text) {
     }
     if (text == "off fast" || text == "disable fast") return status(disable(false) ? "ok" : "error=disable_failed");
     if (text == "flush") return status(!state.enabled.load() || flush() ? "ok" : "error=flush_failed");
-    if (text == "markers_only on" || text == "markers_only off") {
-        bool desired = text == "markers_only on";
-        bool ok = true;
-        if (desired != state.markers_only.load() && state.enabled.load()) {
-#ifdef DE_DCU
-            ok = flush() && configure_dcu(desired ? runtime().kinds & kernel_kinds : runtime().kinds);
-#else
-            ok = set_kinds(runtime().kinds & ~kernel_kinds, !desired);
-#endif
+    if (text.rfind("capture_mode ", 0) == 0) {
+        CaptureMode desired;
+        if (!parse_mode(text.substr(13), desired)) return status("error=invalid_capture_mode");
+        auto previous = state.mode.load();
+        if (previous == desired) return status("ok");
+        // Finish pending graph replays under their original capture policy.
+        bool running = state.enabled.load();
+        if (running && !disable(true)) return status("error=disable_failed");
+        state.mode.store(desired);
+        if (running && !enable()) {
+            state.mode.store(previous);
+            enable();
+            return status("error=capture_mode_failed");
         }
-        if (ok) state.markers_only.store(desired);
-        return status(ok ? "ok" : "error=markers_mode_failed");
+        return status("ok");
     }
     return "error=unknown_command\n";
 }
@@ -200,7 +221,10 @@ __attribute__((constructor)) void initCuptiTracer() {
     auto &owner = runtime();
     auto &state = activity_state();
     state.capture_queries = read_env_bool("TRACER_CUPTI_CAPTURE_QUERIES", 0);
-    state.markers_only.store(read_env_bool("TRACER_CUPTI_MARKERS_ONLY", 0));
+    CaptureMode mode = CaptureMode::Operator;
+    const char *setting = getenv("DE_LATENCY_CAPTURE_MODE");
+    if (setting && !parse_mode(setting, mode)) tracer_log("Invalid DE_LATENCY_CAPTURE_MODE; using operator");
+    state.mode.store(mode);
     owner.kinds = configured_kinds();
 #ifdef DE_DCU
     // DTK installs HSA interceptors only before the first HIP initialization.

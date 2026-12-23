@@ -5,6 +5,7 @@ import signal
 import subprocess
 import time
 from .socket_client import control_path, send_command
+from .session import CAPTURE_MODES
 
 
 DEFAULT_STATE_FILE = os.getenv("DE_LATENCY_CONTROL_STATE_FILE", "/tmp/de_latency_control_state")
@@ -32,10 +33,8 @@ def parse_args():
     )
     parser.add_argument("--timeout", type=float, default=60.0, help="Socket timeout in seconds (includes graceful drain).")
     parser.add_argument(
-        "--markers-only",
-        choices=["on", "off"],
-        default=None,
-        help="Enable/disable markers-only mode (only collect de_marker events to reduce log size).",
+        "--capture-mode", choices=CAPTURE_MODES,
+        help="Change the device capture mode before sending the command.",
     )
     return parser.parse_args()
 
@@ -281,6 +280,11 @@ def run_cupti(state, command, timeout):
 def main():
     args = parse_args()
     state = load_state(args.state_file)
+    # A serve session puts its sockets beside control.state, not in /tmp.
+    if os.path.basename(args.state_file) == "control.state":
+        directory = os.path.dirname(os.path.abspath(args.state_file))
+        for tool in ("CUPTI", "MONKEYPATCH"):
+            os.environ.setdefault(f"TRACER_{tool}_CONTROL_DIR", directory)
     overall_failures = 0
 
     if args.tool in {"all", "monkeypatch"}:
@@ -294,10 +298,9 @@ def main():
         overall_failures += len(failures)
 
     if args.tool in {"all", "cupti", "roctracer"}:
-        if args.markers_only is not None:
-            markers_cmd = f"markers_only {args.markers_only}"
-            results, failures = run_cupti(state, markers_cmd, args.timeout)
-            print_results(f"cupti markers_only={args.markers_only}:", results, failures)
+        if args.capture_mode is not None:
+            results, failures = run_cupti(state, f"capture_mode {args.capture_mode}", args.timeout)
+            print_results(f"device capture_mode={args.capture_mode}:", results, failures)
             overall_failures += len(failures)
         cupti_command = args.command
         if args.command == "off" and args.mode == "fast":

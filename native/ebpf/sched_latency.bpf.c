@@ -77,7 +77,7 @@ struct {
 /* 记录进程变为 Runnable 的时刻: runnable_ts[TID] = { timestamp, type } */
 struct runnable_info {
     __u64 ts;
-    __u8  type; // 0=Wakeup (睡眠唤醒), 1=Preempt (被强占)
+    __u8  type; // 0=wakeup, 1=runnable switch-out, 2=sleeping
 };
 
 struct {
@@ -132,6 +132,9 @@ static __always_inline int trace_wakeup_common(__u32 tid)
 {
     if (is_tracked_tid(tid)) {
         __u64 now = bpf_ktime_get_ns();
+        struct runnable_info *old = bpf_map_lookup_elem(&runnable_ts, &tid);
+        if (old && old->type == 2 && old->ts < now)
+            send_event(tid, old->ts, now, 2);
         record_runnable(tid, now, 0); // Type 0: Wakeup from sleep
     }
     return 0;
@@ -174,8 +177,9 @@ int handle_sched_switch(struct trace_event_raw_sched_switch *ctx)
     __u32 prev_tid = (__u32)ctx->prev_pid;
     long prev_state = ctx->prev_state;
 
-    if (is_tracked_tid(prev_tid) && prev_state == 0) { // 0 == TASK_RUNNING
-        record_runnable(prev_tid, now, 1); // Type 1: Preempted
+    if (is_tracked_tid(prev_tid)) {
+        // Linux 6.8 sched_switch reports R+ as TASK_REPORT_MAX (0x100).
+        record_runnable(prev_tid, now, (prev_state == 0 || prev_state == 0x100) ? 1 : 2);
     }
 
     // -----------------------------------------------------------
@@ -189,9 +193,9 @@ int handle_sched_switch(struct trace_event_raw_sched_switch *ctx)
         if (info && info->ts > 0) {
             __u64 dur_ns = now - info->ts;
             
-            // 过滤极小的调度噪音 (> 5us)
-            if (dur_ns > 5000) {
-                send_event(next_tid, info->ts, now, info->type);
+            if (dur_ns > 0) {
+                // Missing wakeup: do not charge the entire interval to runnable delay.
+                send_event(next_tid, info->ts, now, info->type == 2 ? 3 : info->type);
             }
             
             // 必须删除，防止 Map 爆满和逻辑错误的计算

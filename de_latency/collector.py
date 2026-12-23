@@ -10,6 +10,11 @@ import zmq
 
 from de_latency.protocol import validate_event
 
+try:
+    from msgspec.json import decode as decode_frame
+except ImportError:
+    decode_frame = json.loads
+
 WORKER_EVENTS = frozenset({
     "worker_process_ready", "worker_preprocess_start", "worker_model_execute_span",
     "gpu_forward_start", "gpu_forward_end", "gpu_execute_model",
@@ -47,9 +52,12 @@ class TargetRegistry:
             if isinstance(pid, int) and pid > 0 and pid not in self.pids:
                 self.pids.add(pid)
                 changed = True
-        if event["event_type"] == "thread_role" and payload.get("role") == "asyncio_eventloop":
+        # A worker can execute on a non-main thread; EngineCore can be a
+        # separate process. Keep exact TIDs distinct from worker control PIDs.
+        if (event["event_type"] in {"enginecore_mainloop_span", "worker_model_execute_span", "gpu_execute_model"}
+                or (event["event_type"] == "thread_role" and payload.get("role") == "asyncio_eventloop")):
             tid = event.get("tid") or payload.get("tid")
-            if isinstance(tid, int) and tid > 0 and tid not in self.tids:
+            if isinstance(tid, int) and tid > 0 and tid not in self.tids and tid not in self.pids:
                 self.tids.add(tid)
                 changed = True
         if changed:
@@ -84,23 +92,25 @@ def main():
     try:
         sock.bind(os.getenv("TRACER_ZMQ_ADDR", "ipc:///tmp/tracer.sock"))
         print(f"[collector] ready log={log_path}", flush=True)
-        with log_path.open("w", encoding="utf-8") as stream:
+        with log_path.open("wb", buffering=1024 * 1024) as stream:
             while True:
                 try:
-                    frames = sock.recv_multipart()
+                    frame = sock.recv()
                 except zmq.Again:
                     if stop_at is not None:
                         break
                     continue
                 try:
-                    if len(frames) != 1:
+                    if sock.getsockopt(zmq.RCVMORE):
+                        while sock.getsockopt(zmq.RCVMORE):
+                            sock.recv()
                         raise ValueError("v2 requires a single JSON frame")
-                    event = validate_event(json.loads(frames[0]))
+                    event = validate_event(decode_frame(frame))
                     targets.observe(event)
                     counts[event["source"]] += 1
                     key = f'{event["source"]}:{event.get("pid")}:{event.get("tid")}'
                     producer_drops[key] = max(producer_drops.get(key, 0), event.get("producer_dropped", 0))
-                    stream.write(frames[0].decode("utf-8").rstrip("\n") + "\n")
+                    stream.write(frame.rstrip(b"\n") + b"\n")
                     if sum(counts.values()) % flush_every == 0:
                         stream.flush()
                 except (ValueError, TypeError, KeyError) as exc:

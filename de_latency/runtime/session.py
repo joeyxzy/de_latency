@@ -9,6 +9,22 @@ import urllib.request
 from .socket_client import send_command
 
 ROOT = Path(__file__).resolve().parents[2]
+CAPTURE_MODES = ("request", "operator", "full")
+
+
+def add_capture_mode(parser):
+    parser.add_argument("--capture-mode", choices=CAPTURE_MODES,
+                        default=os.getenv("DE_LATENCY_CAPTURE_MODE", "operator"),
+                        help="request: markers; operator (default): kernels + HIP; full: also HSA")
+
+
+def capture_environment(mode):
+    if mode not in CAPTURE_MODES:
+        raise ValueError(f"invalid DE_LATENCY_CAPTURE_MODE: {mode}")
+    # The native mode selects a subset. Do not inherit stale low-level filters.
+    return {"DE_LATENCY_CAPTURE_MODE": mode, "TRACER_CUPTI_ACTIVITY_KINDS": ""}
+
+
 STARTUP = Path(__file__).resolve().parents[1] / "instrumentation/startup"
 
 
@@ -79,9 +95,10 @@ def healthy(url):
         return False
 
 
-def session_environment(session, *, python_enabled=True, cupti_enabled=True, gpu=None, base=None):
+def session_environment(session, *, python_enabled=True, cupti_enabled=True, gpu=None, base=None, capture_mode=None):
     session = Path(session).resolve()
     env = dict(os.environ if base is None else base)
+    env.update(capture_environment(capture_mode or env.get("DE_LATENCY_CAPTURE_MODE", "operator")))
     # Do not inherit an earlier manual injection of our tracer into collector
     # or disabled-CUPTI sessions. Preserve unrelated user preload libraries.
     preload = env.get("LD_PRELOAD", "")

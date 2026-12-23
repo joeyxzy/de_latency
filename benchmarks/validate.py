@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from benchmarks.acceptance import validate_capture
 from de_latency.runtime.socket_client import send_command
-from de_latency.runtime.session import STARTUP
+from de_latency.runtime.session import STARTUP, add_capture_mode, capture_environment
 
 
 def wait_for(predicate, timeout, label, processes=()):
@@ -56,6 +56,7 @@ def main():
     parser.add_argument("--session", type=Path, required=True)
     parser.add_argument("--ebpf", choices=["sudo", "external", "off"], default="sudo")
     parser.add_argument("--graph", action="store_true")
+    add_capture_mode(parser)
     parser.add_argument("--tp", type=int, default=1)
     parser.add_argument("--pp", type=int, default=1)
     parser.add_argument("--prompts", type=int, default=16)
@@ -73,6 +74,7 @@ def main():
     if len(str(session / "de_latency_monkeypatch_9999999.sock").encode()) >= 108:
         raise ValueError("session path too long for Unix sockets")
     env = os.environ.copy()
+    env.update(capture_environment(args.capture_mode))
     env.update({
         "DE_LATENCY_SESSION_ID": session.name,
         "DE_LATENCY_LOG_PATH": str(session / "events.log"),
@@ -87,7 +89,7 @@ def main():
         "PYTHONPATH": os.pathsep.join([str(STARTUP), str(ROOT), env.get("PYTHONPATH", "")]),
         "TRACER_CUPTI_START_ENABLED": "0",
         "TRACER_CUPTI_START_DELAY_SEC": "0",
-        "TRACER_ZMQ_SNDHWM": "200000",
+        "TRACER_ZMQ_SNDHWM": env.get("TRACER_ZMQ_SNDHWM", "200000"),
         "TRACER_DEBUG_LOG_PATH": str(session / "cupti.log"),
         "TRACER_DRAIN_TIMEOUT_SEC": "120",
     })
@@ -108,6 +110,7 @@ def main():
         port_socket.bind(("127.0.0.1", 0))
         port = port_socket.getsockname()[1]
     manifest = {"python": sys.executable, "model": args.model, "gpu": args.gpu,
+                "capture_mode": args.capture_mode,
                 "hip_visible_devices": env["HIP_VISIBLE_DEVICES"],
                 "gpu_memory_utilization": args.gpu_memory_utilization,
                 "graph": args.graph, "tp": args.tp, "pp": args.pp, "port": port}

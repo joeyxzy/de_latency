@@ -4,9 +4,21 @@
 
 本分支以 `feature/newer-vllm` 的 `4909b80` 为基线，保留 vLLM 0.20.x 插桩，额外支持海光 `0.18.1+das.dtk2604` 的 `vllm_hcu`。海光验证环境为 BW150、DTK 26.04、Python 3.10、PyTorch HIP 2.10.0。0.20.x 的原 CUDA 验收记录不代表已在 DCU 上验证。
 
+## 设备采集模式
+
+`de-latency serve` 和 `benchmarks/validate.py` 使用 `--capture-mode request|operator|full`，默认 **operator**。启动服务时将此选项放在 `-- MODEL` 之前。也可设置 `DE_LATENCY_CAPTURE_MODE`，命令行优先。三种模式只控制设备采集，Python 和 eBPF 仍独立启停。
+
+| 模式 | 设备侧记录 | 适用场景 |
+|---|---|---|
+| `request` | 四类 Marker Kernel 和对应元数据 | 请求延迟分解 |
+| `operator`（默认） | request + 普通 Kernel、内存操作、HIP Runtime（含 Graph Launch 和同步） | 日常算子分析 |
+| `full` | operator + HSA API | 排查底层队列、信号及驱动调用 |
+
+模式在采集时生效。`operator` 不记录 HSA API，`full` 仍沿用高频查询过滤策略。旧的 `--markers-only` 和 `TRACER_CUPTI_MARKERS_ONLY` 已由 `request` 替代。具体命令见 [常用指令](docs/commands.md)。
+
 ## DCU Marker 与请求区间
 
-`execute_model`、`sample_tokens` 前后在 PyTorch 当前 HIP 流发射单 block、单线程的 `de_marker`。HIP launch ENTER 回调将线程局部的 `role|dispatch_key` 与进程内 correlation ID 绑定；异步 HIP_OPS 记录提供实际设备起止时间。每个标记产生一个 `kernel` 和一个 `marker`，后者沿用新版 `dispatch_windows.py` 的格式。`markers_only` 仍需启用 launch 回调，但不会输出普通 API 或计算 kernel。
+`execute_model`、`sample_tokens` 前后在 PyTorch 当前 HIP 流发射单 block、单线程的 `de_marker`。HIP launch ENTER 回调将线程局部的 `role|dispatch_key` 与进程内 correlation ID 绑定；异步 HIP_OPS 记录提供实际设备起止时间。每个标记产生一个 `kernel` 和一个 `marker`，后者沿用新版 `dispatch_windows.py` 的格式。`request` 仍需启用 launch 回调，但不会输出普通 API 或计算 kernel。
 
 同一 dispatch 取 `exec_start/sample_start` 最早的设备开始和 `exec_end/sample_end` 最晚的设备结束。Scheduler 决定请求归属和阶段；设备窗口包含流内空隙，不是 kernel 时间之和。缺失标记时分析器保留 Worker / Scheduler 回退，DCU 自动验收要求请求轨道的 `start_source` 和 `end_source` 均为 `gpu_marker`。独立流只有通过流间依赖才能被这些标记覆盖。
 
@@ -243,7 +255,7 @@ HIP_VISIBLE_DEVICES=0 DE_LATENCY_DISABLE_SITECUSTOMIZE=1 python benchmarks/check
 python benchmarks/replay_regression.py historical.log baseline.compute_breakdown.json replay.json
 ```
 
-语义检查直接对照当前安装的 vLLM 原实现，覆盖正常输出、取消、异常及输出循环，不加载模型权重。控制检查需要 DCU，但不加载模型，验证 on/off/flush/markers-only 与重启后的真实 HIP 事件。数值回归比较逐请求分解、汇总、缺失项和 prefill re-entry。
+语义检查直接对照当前安装的 vLLM 原实现，覆盖正常输出、取消、异常及输出循环，不加载模型权重。控制检查需要 DCU，但不加载模型，验证 on/off/flush、三种采集模式切换与重启后的真实 HIP 事件。数值回归比较逐请求分解、汇总、缺失项和 prefill re-entry。
 
 新采集的 TTFT 分解使用 version 5 的独占墙钟区间，避免 OS 等待重复叠加及 worker 执行窗口越过首 token；旧 v1 日志保留 version 4 的历史数值口径。
 

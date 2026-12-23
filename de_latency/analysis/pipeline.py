@@ -22,6 +22,7 @@ from .os_scheduling import estimate_offset, attribute_os_waits
 from .model import AnalysisResult
 from de_latency.export.perfetto import PerfettoWriter
 from de_latency.export.gpu import append_gpu_trace
+from de_latency.export.cpu import append_cpu_states
 from de_latency.export.os_scheduling import append_eventloop_waits
 
 
@@ -47,9 +48,11 @@ def analyze_logs(input_file):
     append_core_trace(log_data, trace_events, writer)
     append_gpu_trace(trace_events, writer, log_data.cupti_events, log_data.all_kernels_map, log_data.eager_kernels,
                      worker_analysis.generated_dispatch_slices[0]['pid'] if worker_analysis.generated_dispatch_slices else None)
-    append_eventloop_waits(trace_events, writer, os_result.by_tid, log_data.eventloop_thread_tids,
-                          log_data.thread_mono_to_wall_offset_by_tid, offset,
-                          log_data.thread_roles_by_tid, log_data.TRACE_TS_ORIGIN_NS)
+    cpu_threads = append_cpu_states(trace_events, writer, log_data, offset)
+    if not log_data.ebpf_blocked_events:
+        append_eventloop_waits(trace_events, writer, os_result.by_tid, log_data.eventloop_thread_tids,
+                              log_data.thread_mono_to_wall_offset_by_tid, offset,
+                              log_data.thread_roles_by_tid, log_data.TRACE_TS_ORIGIN_NS)
     sorted_req_ids = append_request_trace(
         compute_analysis, dispatch_analysis, log_data, os_result, request_index,
         request_stages, request_timing, worker_analysis, trace_events, writer,
@@ -58,6 +61,7 @@ def analyze_logs(input_file):
         "schema_version": 2,
         "input": log_data.diagnostics.as_dict(),
         "request_count": len(request_index.all_req_ids),
+        "cpu_threads": cpu_threads,
         "os_delay_ms_by_request": {rid: ns / 1e6 for rid, ns in os_result.request_delay_ns.items()},
     }
     alignment = build_alignment_debug_trace(log_data.execute_model_span, log_data.ebpf_sched_latency_events)

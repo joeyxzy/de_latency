@@ -54,7 +54,7 @@ void decode(CUpti_Activity *record) {
     auto &state = activity_state();
     bool kernel = record->kind == CUPTI_ACTIVITY_KIND_KERNEL || record->kind == CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL;
     bool marker = kernel && strstr(reinterpret_cast<CUpti_ActivityKernel4 *>(record)->name, "de_marker");
-    if (state.markers_only.load() && !marker) return;
+    if (state.mode.load() == CaptureMode::Request && !marker) return;
     UnifiedTraceRecord result{};
     result.pid = getpid();
     switch (record->kind) {
